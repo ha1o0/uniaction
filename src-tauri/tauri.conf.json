@@ -1,0 +1,10 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Uniaction", "version": "0.1.0", "identifier": "dev.uniaction.hub",
+  "build": { "beforeDevCommand": "npm.cmd run dev", "devUrl": "http://127.0.0.1:1420", "beforeBuildCommand": "npm.cmd run build", "frontendDist": "../dist" },
+  "app": {
+    "windows": [{ "label": "main", "title": "Uniaction", "width": 1440, "height": 940, "minWidth": 980, "minHeight": 640, "center": true }],
+    "security": { "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: data: https:; connect-src ipc: http://ipc.localhost; font-src 'self' data:; object-src 'none'; base-uri 'self'" }
+  },
+  "bundle": { "active": true, "targets": "all", "resources": ["../dist"], "icon": ["icons/icon.ico", "icons/icon.png", "icons/icon.icns"] }
+}
