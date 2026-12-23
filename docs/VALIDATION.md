@@ -1,5 +1,24 @@
 # 验证记录
 
+## 新版桌面构建与运行 — 2026-12-23
+
+- 基于当前工作区的界面改动（包含 `src/workspace.css`）重新构建，未修改业务源码或覆盖已有改动。
+- `npm.cmd run desktop:build -- --no-bundle`：TypeScript 检查、Vite 生产构建和 Rust release 编译通过；Rust 编译耗时 2 分 15 秒。
+- 新 EXE：`src-tauri/target/release/uniaction.exe`，18,620,416 字节，修改时间为本机时间 2026-12-23 14:04:52；SHA-256 为 `897815e66e8053bcb282de3b48f531592e1d79bfd709aed1f2f141fc223422b3`。
+- 关闭占用该路径的旧版桌面进程后，实际启动新 EXE（PID 52960）。恢复应用保存的最小化窗口状态后，确认主窗口标题为 `Uniaction`、窗口句柄为 `29823572`、可见且正常响应，保持应用运行。
+- `npm.cmd test`：2 项通过。默认 `npm.cmd run test:e2e` 因缺少 Playwright Chromium 浏览器文件而未能启动测试；随后通过临时配置使用本机 Microsoft Edge，`npm.cmd run test:e2e -- --config .runtime/playwright-desktop-validation.config.ts`：3 项全部通过，临时配置已清理。覆盖账号筛选、虚拟日志、默认分支确认、六套主题和产物视图，已查看回归截图。界面回归使用 fixture，不代表真实 provider 联调。
+- `npm.cmd run desktop:build -- --bundles nsis` 的前端及 release 编译完成，但 NSIS 3.13 官方工具下载超时，安装包未重新生成；现存 `Uniaction_0.1.0_x64-setup.exe` 仍为 2026-12-17 版本。
+- 审查本轮操作未引入业务源码变更；`git diff --check` 通过。仅补充本验证记录，保留用户已有界面和文档改动；未执行真实远端发布或安装器安装。
+
+## 最终交付确认 — 2026-12-23
+
+- 核实 2026-12-17 的最终修复版 release EXE、独立服务与 NSIS 安装包均已生成，时间晚于对应源码修改；本次仅补齐进度和验证文档。
+- 重新运行 `npm.cmd run core:test`：12 项通过；`npm.cmd test`：2 项通过；`npm.cmd run test:e2e`：3 项通过；`npm.cmd run test:server`：独立服务随包前端、端口、只读连接查询、运行状态保留与取消检查通过。
+- 在 Kettu 终端启动 `npm.cmd run dev:web`，使用 `browser_navigate` 打开连接真实 Rust 服务的页面（HTTP 200），检查页面截图和控制台，无脚本错误。预览使用独立数据目录。
+- 直接启动 `src-tauri/target/release/uniaction.exe`，窗口标题为 `Uniaction`，存在主窗口句柄且正常响应，保持窗口供用户查看。
+- NSIS 安装包：`src-tauri/target/release/bundle/nsis/Uniaction_0.1.0_x64-setup.exe`，8,254,539 字节；SHA-256 为 `115ec729137a3fa9f39dc66698dbbf33f5af8cb2bf8b95c5bb4453dd1916c8be`。桌面 EXE 的 SHA-256 为 `762ae3c9a6291ace0ae9e9175b3ff0297f506fca35ef5bf26199c5b0e949f0fc`。
+- 审查本次差异仅包含完成状态、实际校验结果与产物信息；未更改业务源码。真实远端账号、SSH、系统通知展示、安装器实际安装及 macOS/Linux 尚未联调。
+
 ## Phase 4 — 2026-12-17（续接原会话）
 
 - `npm.cmd run build`：TypeScript 与 Vite 生产构建通过。`npm.cmd test`：2 项单元测试通过；修正 Vitest 误收集 Playwright 用例的执行范围。
@@ -10,7 +29,7 @@
 - 真实 Rust 服务的 Web 页面检查通过，无页面脚本错误；正式桌面 EXE 实际启动并响应，查看了截图，验证桌面运行时标识、MCP/Web 启停和正式 Web 页面密钥登录，检查后还原用户偏好。
 - `npm.cmd run test:server`：实际独立 EXE 从临时安装目录加载 `_up_/dist`；自定义端口返回正确；`--print-connection` 不创建数据目录，也不把正在运行的构建标为取消；随后停止测试进程并清理临时目录。
 - 修复独立服务随包前端路径与连接查询副作用；Vite 忽略 Rust 编译、运行数据和测试输出目录，避免 Windows 编译文件锁触发 watcher 错误。
-- Windows release 编译和 NSIS 安装包已生成；最终修复版重打包与启动确认进行中。首次工具下载超时，改用已从官方地址下载的本机缓存，打包器哈希校验通过。
+- Windows release 编译和最终修复版 NSIS 安装包已生成，续接时已确认产物与桌面启动。首次工具下载超时，改用已从官方地址下载的本机缓存，打包器哈希校验通过。
 - 变更按本轮文件快照复核，受影响检查与既有回归均通过。外部 provider/Release/Webhook 使用 loopback HTTP fixture；真实账号、真实 SSH、系统通知展示、安装器实际安装和其他操作系统尚未验证。
 
 ## Phase 3 — 2026-12-17
