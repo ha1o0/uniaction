@@ -17,6 +17,11 @@ export interface ProjectSource {
   id: string; accountId: string; externalId: string; fullName: string;
   defaultBranch: string; enabled: boolean; groupTag: string; webUrl?: string;
 }
+export interface ProjectPage {
+  items: ProjectSource[]; page: number; pageSize: number; query: string;
+  hasNext: boolean; total: number | null; fetchedAt: string; fromCache: boolean; notice: string | null;
+}
+export interface ProjectPageInput { page?: number; query?: string; refresh?: boolean; }
 export interface BuildRun {
   id: string; externalId: string; sourceType: 'remote' | 'local';
   provider: ProviderKind | 'local'; accountId?: string; projectId?: string;

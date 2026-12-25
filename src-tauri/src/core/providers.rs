@@ -6,7 +6,6 @@ use base64::Engine;
 
 fn segment(value:&str)->String { url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>().replace('+',"%20") }
 fn repo_path(project:&Value)->String { text(project,"fullName").split('/').map(segment).collect::<Vec<_>>().join("/") }
-fn project_id(account:&Value,external:&str)->String {format!("{}:{external}",text(account,"id"))}
 pub fn base_url(provider:&str,raw:&str)->Result<String> {
     let mut url=url::Url::parse(raw.trim().trim_end_matches('/')).map_err(|_|"实例地址格式错误".to_string())?;
     check(["https","http"].contains(&url.scheme()) && url.host_str().is_some(),"实例地址必须使用 HTTP(S)")?;
@@ -23,6 +22,16 @@ impl Core {
         if text(account,"provider")=="gitlab" {format!("{base}/api/v4/{}",path.trim_start_matches('/'))} else {format!("{base}/{}",path.trim_start_matches('/'))}
     }
     pub async fn api(&self,account:&Value,method:Method,path:&str,body:Option<Value>)->Result<Response> {
+        self.api_with_etag(account,method,path,body,None).await
+    }
+    pub(crate) async fn api_with_etag(&self,account:&Value,method:Method,path:&str,body:Option<Value>,etag:Option<&str>)->Result<Response> {
+        let account_id=required(account,"id")?;
+        let lock={let mut locks=self.api_locks.lock().map_err(|e|e.to_string())?;locks.entry(account_id.into()).or_insert_with(||Arc::new(tokio::sync::Mutex::new(()))).clone()};
+        let _guard=lock.lock().await;
+        let bucket=format!("{account_id}:{}",if path.starts_with("search/"){"search"}else{"core"});
+        let now=chrono::Utc::now().timestamp();
+        let until={let cooldowns=self.api_cooldowns.lock().map_err(|e|e.to_string())?;cooldowns.get(&bucket).copied().unwrap_or(0).max(cooldowns.get(account_id).copied().unwrap_or(0))};
+        check(until<=now,&format!("429：API 请求已限流，请在 {} 秒后手动重试",(until-now).max(1)))?;
         let url=self.provider_url(account,path);
         let token=self.secrets.get(required(account,"secretRef")?)?;
         let mut request=self.client.request(method.clone(),url).header("Accept","application/json");
@@ -31,10 +40,30 @@ impl Core {
             "gitlab"=>request.header("PRIVATE-TOKEN",&token),
             _=>request.bearer_auth(&token).header("X-GitHub-Api-Version","2022-11-28"),
         };
+        if let Some(etag)=etag {request=request.header("If-None-Match",etag);}
         if let Some(body)=body {request=request.json(&body);}
         let response=request.send().await.map_err(|e|format!("无法连接实例：{}",if e.is_timeout(){"请求超时"}else{"网络或证书错误"}))?;
+        let now=chrono::Utc::now().timestamp();
+        let code=response.status().as_u16();
+        let headers=response.headers();
+        let exhausted=headers.get("x-ratelimit-remaining").or_else(||headers.get("ratelimit-remaining")).and_then(|v|v.to_str().ok())==Some("0");
+        let reset=headers.get("x-ratelimit-reset").or_else(||headers.get("ratelimit-reset")).and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<i64>().ok());
+        let retry=headers.get("retry-after").and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<i64>().ok().map(|n|now.saturating_add(n.max(1))).or_else(||chrono::DateTime::parse_from_rfc2822(v).ok().map(|d|d.timestamp())));
+        if exhausted {self.api_cooldowns.lock().map_err(|e|e.to_string())?.insert(bucket.clone(),reset.unwrap_or(now+60).max(now+1));}
+        if code==429 || code==403 && (retry.is_some() || exhausted) {
+            let until=retry.into_iter().chain(reset.filter(|_|exhausted)).max().unwrap_or(now+60).max(now+1);
+            self.api_cooldowns.lock().map_err(|e|e.to_string())?.insert(if retry.is_some() || !exhausted{account_id.into()}else{bucket},until);
+            return Err(format!("{code}：API 请求已限流，请在 {} 秒后手动重试",until-now));
+        }
         if response.status().is_success() || response.status().is_redirection() {return Ok(response);}
-        Err(match response.status().as_u16() {
+        if code==403 {
+            let body=response.text().await.unwrap_or_default().to_lowercase();
+            if body.contains("rate limit") || body.contains("abuse detection") {
+                self.api_cooldowns.lock().map_err(|e|e.to_string())?.insert(account_id.into(),now+60);
+                return Err("403：API 请求已限流，请至少等待 60 秒后手动重试".into());
+            }
+        }
+        Err(match code {
             401=>"401：凭据失效或用户名错误".into(),403=>"403：权限不足或 API 频率限制，请检查令牌授权".into(),404=>"404：资源不存在或无访问权限".into(),429=>"429：请求过于频繁，请稍后重试".into(),code=>format!("上游 API 返回 {code}"),
         })
     }
@@ -46,6 +75,7 @@ impl Core {
         Ok(user)
     }
     pub async fn save_account(&self,input:&Value)->Result<Value> {
+        let _projects=self.project_loading.lock().await;
         let provider=required(input,"provider")?;
         check(["github","gitlab","jenkins"].contains(&provider),"暂不支持该平台")?;
         let old=if text(input,"id").is_empty(){None}else{Some(self.db.need("accounts",text(input,"id"))?)};
@@ -64,6 +94,7 @@ impl Core {
         if provider!="jenkins" {a["username"]=json!(user["login"].as_str().or(user["username"].as_str()).unwrap_or(""));}
         a["avatarUrl"]=user["avatar_url"].clone();
         self.db.put("accounts",&a)?;
+        self.db.clear_project_pages(&account_id)?;
         self.event("account","success","账号连接成功",text(&a,"name"),None)?;
         Ok(a)
     }
@@ -76,45 +107,8 @@ impl Core {
         result.map(|_|a)
     }
     pub async fn discover_projects(&self,account_id:&str)->Result<Value> {
-        let a=self.db.need("accounts",account_id)?;
-        let mut output=vec![];
-        match text(&a,"provider") {
-            "github"|"gitlab"=>{
-                for page in 1..=20 {
-                    let path=if text(&a,"provider")=="github" {format!("user/repos?per_page=100&page={page}&sort=updated&affiliation=owner,collaborator,organization_member")}else{format!("projects?membership=true&per_page=100&page={page}&order_by=last_activity_at")};
-                    let data=self.api_json(&a,&path).await?;
-                    let items=data.as_array().ok_or("仓库列表格式错误")?;
-                    for item in items {
-                        let external=item["id"].as_str().map(str::to_string).unwrap_or_else(||item["id"].to_string());
-                        let pid=project_id(&a,&external);
-                        let old=self.db.get("projects",&pid)?;
-                        let p=json!({"id":pid,"accountId":account_id,"externalId":external,"fullName":item["full_name"].as_str().or(item["path_with_namespace"].as_str()).unwrap_or(""),"defaultBranch":item["default_branch"].as_str().unwrap_or("main"),"enabled":old.as_ref().and_then(|v|v["enabled"].as_bool()).unwrap_or(false),"groupTag":old.as_ref().map(|v|text(v,"groupTag")).unwrap_or(""),"webUrl":item["html_url"].as_str().or(item["web_url"].as_str()).unwrap_or("")});
-                        self.db.put("projects",&p)?;output.push(p);
-                    }
-                    if items.len()<100 {break;}
-                    if page==20 {self.event("system","warning","仓库发现达到 2000 条上限","可使用专用账号减少无关仓库",None)?;}
-                }
-            },
-            "jenkins"=>{
-                let mut queue=vec![(String::new(),String::new(),0)];
-                while let Some((api_path,prefix,depth))=queue.pop() {
-                    check(depth<20 && output.len()<2000,"Jenkins 目录超过发现限制")?;
-                    let data=self.api_json(&a,&format!("{api_path}api/json?tree=jobs[name,_class,color,buildable]")).await?;
-                    for item in data["jobs"].as_array().unwrap_or(&vec![]) {
-                        let name=required(item,"name")?;
-                        let full=if prefix.is_empty(){name.to_string()}else{format!("{prefix}/{name}")};
-                        let child_path=format!("{api_path}job/{}/",segment(name));
-                        let class=text(item,"_class");
-                        if class.contains("Folder") || class.contains("MultiBranch") || class.contains("OrganizationFolder") {queue.push((child_path,full,depth+1));continue;}
-                        let pid=project_id(&a,&full);
-                        let old=self.db.get("projects",&pid)?;
-                        let p=json!({"id":pid,"accountId":account_id,"externalId":full,"fullName":full,"defaultBranch":"main","enabled":old.as_ref().and_then(|v|v["enabled"].as_bool()).unwrap_or(false),"groupTag":"","webUrl":self.provider_url(&a,&child_path)});
-                        self.db.put("projects",&p)?;output.push(p);
-                    }
-                }
-            },_=>return Err("不支持的平台".into()),
-        }
-        Ok(json!(output))
+        let page=self.project_page(&json!({"accountId":account_id})).await?;
+        Ok(page["items"].clone())
     }
     fn jenkins_path(project:&Value)->String {format!("{}/",text(project,"externalId").split('/').map(|s|format!("job/{}",segment(s))).collect::<Vec<_>>().join("/"))}
     pub async fn list_runs(&self,project_id:&str)->Result<Value> {

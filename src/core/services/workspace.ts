@@ -6,6 +6,7 @@ export function createWorkspaceService(runtime: RuntimeAdapter): WorkspaceServic
     snapshot: () => invoke('snapshot'), refresh: () => invoke('refresh'),
     saveAccount: input => invoke('save_account', { input }), removeAccount: id => invoke('remove_account', { id }),
     discoverProjects: accountId => invoke('discover_projects', { accountId }),
+    projectPage: (accountId, input = {}) => invoke('project_page', { accountId, ...input }),
     setProjectEnabled: (id, enabled) => invoke('set_project_enabled', { id, enabled }),
     workflows: (accountId, projectId) => invoke('list_workflows', { accountId, projectId }),
     trigger: (accountId, projectId, workflowId, branch, confirmed) => invoke('trigger', { accountId, projectId, workflowId, branch, confirmed }),

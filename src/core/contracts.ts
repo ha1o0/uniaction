@@ -1,4 +1,4 @@
-import type { Account, AccountInput, Approval, Artifact, BuildRun, DeployTarget, Json, LocalTask, LogLine, NotificationRule, Preferences, ProjectSource, RefreshResult, ReleaseInput, Snapshot, Workflow } from './models';
+import type { Account, AccountInput, Approval, Artifact, BuildRun, DeployTarget, Json, LocalTask, LogLine, NotificationRule, Preferences, ProjectPage, ProjectPageInput, ProjectSource, RefreshResult, ReleaseInput, Snapshot, Workflow } from './models';
 
 /** Only the runtime adapter knows about Tauri, HTTP, native dialogs and the OS. */
 export interface RuntimeAdapter {
@@ -34,6 +34,7 @@ export interface WorkspaceService {
   saveAccount(input: AccountInput): Promise<Account>;
   removeAccount(id: string): Promise<void>;
   discoverProjects(accountId: string): Promise<ProjectSource[]>;
+  projectPage(accountId: string, input?: ProjectPageInput): Promise<ProjectPage>;
   setProjectEnabled(id: string, enabled: boolean): Promise<void>;
   workflows(accountId: string, projectId: string): Promise<Workflow[]>;
   trigger(accountId: string, projectId: string, workflowId: string, branch: string, confirmed: boolean): Promise<void>;

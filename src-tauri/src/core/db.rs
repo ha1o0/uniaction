@@ -10,10 +10,11 @@ impl Db {
         c.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
         c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;").map_err(|e| e.to_string())?;
         let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(|e| e.to_string())?;
-        check(version <= 1, "数据库版本高于当前程序，请使用更新版本")?;
-        if version == 0 {
+        check(version <= 2, "数据库版本高于当前程序，请使用更新版本")?;
+        if version < 2 {
             let tx = c.transaction().map_err(|e| e.to_string())?;
-            tx.execute_batch(include_str!("../../migrations/001_initial.sql")).map_err(|e| e.to_string())?;
+            if version == 0 {tx.execute_batch(include_str!("../../migrations/001_initial.sql")).map_err(|e| e.to_string())?;}
+            tx.execute_batch(include_str!("../../migrations/002_project_pages.sql")).map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
         }
         let db = Self { connection: Mutex::new(c) };
@@ -21,7 +22,7 @@ impl Db {
         Ok(db)
     }
     fn table(table: &str) -> Result<&str> {
-        check(["accounts","projects","build_runs","artifacts","local_tasks","deploy_targets","notification_rules","preferences","events","approvals","deployments"].contains(&table), "未知数据表")?;
+        check(["accounts","projects","project_pages","build_runs","artifacts","local_tasks","deploy_targets","notification_rules","preferences","events","approvals","deployments"].contains(&table), "未知数据表")?;
         Ok(table)
     }
     pub fn all(&self, table: &str) -> Result<Vec<Value>> {
@@ -57,6 +58,7 @@ impl Db {
         let result = match table {
             "accounts" => c.execute("INSERT INTO accounts(id,provider,name,base_url,auth_type,secret_ref,status,last_checked_at,data_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(id) DO UPDATE SET name=excluded.name,base_url=excluded.base_url,status=excluded.status,last_checked_at=excluded.last_checked_at,data_json=excluded.data_json", params![id,text(v,"provider"),text(v,"name"),text(v,"baseUrl"),text(v,"authType"),text(v,"secretRef"),text(v,"status"),text(v,"lastCheckedAt"),raw]),
             "projects" => c.execute("INSERT INTO projects(id,account_id,external_id,full_name,enabled,data_json) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET full_name=excluded.full_name,enabled=excluded.enabled,data_json=excluded.data_json", params![id,text(v,"accountId"),text(v,"externalId"),text(v,"fullName"),v["enabled"].as_bool().unwrap_or(false),raw]),
+            "project_pages" => c.execute("INSERT INTO project_pages(id,account_id,query,page,data_json) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET data_json=excluded.data_json", params![id,text(v,"accountId"),text(v,"query"),v["page"].as_i64().unwrap_or(1),raw]),
             "build_runs" => c.execute("INSERT INTO build_runs(id,account_id,project_id,source_type,status,started_at,data_json) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id) DO UPDATE SET status=excluded.status,data_json=excluded.data_json", params![id,v["accountId"].as_str(),v["projectId"].as_str(),text(v,"sourceType"),text(v,"status"),text(v,"startedAt"),raw]),
             "artifacts" => c.execute("INSERT INTO artifacts(id,run_id,project_id,account_id,name,created_at,size_bytes,data_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(id) DO UPDATE SET size_bytes=excluded.size_bytes,data_json=excluded.data_json", params![id,v["runId"].as_str(),v["projectId"].as_str(),v["accountId"].as_str(),text(v,"name"),text(v,"createdAt"),v["sizeBytes"].as_i64().unwrap_or(0),raw]),
             "events" => c.execute("INSERT INTO events(id,created_at,data_json) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET data_json=excluded.data_json", params![id,text(v,"createdAt"),raw]),
@@ -69,6 +71,24 @@ impl Db {
     pub fn delete(&self, table: &str, id: &str) -> Result<()> {
         let table = Self::table(table)?;
         self.connection.lock().map_err(|e| e.to_string())?.execute(&format!("DELETE FROM {table} WHERE id=?1"),[id]).map(|_|()).map_err(|e|e.to_string())
+    }
+    pub fn clear_project_pages(&self, account_id: &str) -> Result<()> {
+        self.connection.lock().map_err(|e|e.to_string())?.execute("DELETE FROM project_pages WHERE account_id=?1", [account_id]).map(|_|()).map_err(|e|e.to_string())
+    }
+    pub fn discard_project_pages_after(&self, account_id: &str, query: &str, page: u64) -> Result<()> {
+        self.connection.lock().map_err(|e|e.to_string())?.execute("DELETE FROM project_pages WHERE account_id=?1 AND query=?2 AND page>?3", params![account_id,query,page as i64]).map(|_|()).map_err(|e|e.to_string())
+    }
+    pub fn cache_project(&self, mut project: Value) -> Result<Value> {
+        use rusqlite::OptionalExtension;
+        let c = self.connection.lock().map_err(|e|e.to_string())?;
+        let old: Option<String> = c.query_row("SELECT data_json FROM projects WHERE id=?1", [required(&project,"id")?], |r|r.get(0)).optional().map_err(|e|e.to_string())?;
+        if let Some(old) = old {
+            let old: Value = serde_json::from_str(&old).map_err(|e|e.to_string())?;
+            project["enabled"] = json!(old["enabled"].as_bool().unwrap_or(false));
+            project["groupTag"] = json!(text(&old,"groupTag"));
+        }
+        c.execute("INSERT INTO projects(id,account_id,external_id,full_name,enabled,data_json) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET full_name=excluded.full_name,data_json=excluded.data_json", params![text(&project,"id"),text(&project,"accountId"),text(&project,"externalId"),text(&project,"fullName"),project["enabled"]==true,project.to_string()]).map_err(|e|e.to_string())?;
+        Ok(project)
     }
     pub fn append_logs(&self, run_id: &str, lines: &[(String,String)]) -> Result<()> {
         if lines.is_empty() { return Ok(()); }

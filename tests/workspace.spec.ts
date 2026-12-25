@@ -59,3 +59,51 @@ test('switches themes and views artifacts without errors', async ({ page }) => {
   await page.getByRole('button', { name: '构建总览', exact: true }).click();
   await page.screenshot({ path: 'test-results/builds-light.png', fullPage: true });
 });
+
+test('repository picker loads one page and searches only on explicit submit', async ({ page }) => {
+  const data = fixture();
+  data.projects[1].accountId = 'a0';
+  const calls: { accountId: string; query: string; page: number; refresh: boolean }[] = [];
+  const visited = new Set<string>();
+  await page.route('**/api/execute', async route => {
+    const { operation, args } = route.request().postDataJSON();
+    if (operation === 'snapshot') return route.fulfill({ json: { result: data } });
+    if (operation === 'set_project_enabled') {
+      const project = data.projects.find(p => p.id === args.id)!; project.enabled = args.enabled;
+      return route.fulfill({ json: { result: null } });
+    }
+    if (operation !== 'project_page') return route.fallback();
+    calls.push(args);
+    const key = JSON.stringify([args.accountId, args.query, args.page]);
+    const fromCache = visited.has(key) && !args.refresh; visited.add(key);
+    const items = args.query || args.page === 2 ? [data.projects[1]] : [data.projects[0]];
+    return route.fulfill({ json: { result: { items, page: args.page, pageSize: 100, query: args.query, hasNext: !args.query && args.page === 1, total: null, fromCache, fetchedAt: '2026-12-23T08:00:00Z', notice: null } } });
+  });
+  await page.getByRole('button', { name: '设置', exact: true }).click();
+  await page.getByRole('button', { name: '选择仓库' }).first().click();
+  const dialog = page.getByRole('dialog', { name: '选择监控的项目' });
+  await expect(dialog.getByText('sidney/uniaction', { exact: true })).toBeVisible();
+  expect(calls).toHaveLength(1);
+  await expect(dialog.getByRole('button', { name: '上一页' })).toBeDisabled();
+  await dialog.getByRole('button', { name: '下一页' }).click();
+  await expect(dialog.getByText('acme/design-system', { exact: true })).toBeVisible();
+  expect(calls).toHaveLength(2);
+  await dialog.getByRole('button', { name: '上一页' }).click();
+  await expect(dialog.getByRole('status')).toContainText('本地缓存');
+  const beforeTyping = calls.length;
+  await dialog.getByRole('textbox', { name: '搜索仓库' }).fill('design');
+  await page.waitForTimeout(400);
+  expect(calls).toHaveLength(beforeTyping);
+  await dialog.getByRole('button', { name: '搜索', exact: true }).click();
+  await expect(dialog.getByText('acme/design-system', { exact: true })).toBeVisible();
+  expect(calls.at(-1)).toMatchObject({ accountId: 'a0', query: 'design', page: 1 });
+  await expect(dialog.getByRole('button', { name: '下一页' })).toBeDisabled();
+  await dialog.getByRole('button', { name: '刷新当前仓库页' }).click();
+  await expect.poll(() => calls.at(-1)?.refresh).toBe(true);
+  await dialog.getByRole('button', { name: '完成' }).click();
+  await page.getByRole('button', { name: '选择仓库' }).first().click();
+  await expect(dialog.getByRole('status')).toContainText('本地缓存');
+  await dialog.getByRole('switch', { name: '监控 sidney/uniaction' }).click();
+  await expect(dialog.getByRole('switch', { name: '监控 sidney/uniaction' })).not.toBeChecked();
+  await page.screenshot({ path: 'test-results/project-picker.png', fullPage: true });
+});

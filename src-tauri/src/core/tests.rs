@@ -118,6 +118,25 @@ async fn windows_process_job_cancels_descendants_after_the_leader_exits(){
     tokio::time::timeout(std::time::Duration::from_secs(5),child.wait()).await.unwrap().unwrap();assert!(child.try_wait().unwrap().is_some());assert!(!dir.path().join("orphan-finished.txt").exists());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_process_group_cancels_descendants_after_the_leader_exits(){
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("child.sh"), "echo ready > child-ready.txt\nsleep 2\necho unexpected > orphan-finished.txt\n").unwrap();
+    let command = super::local::shell("sh child.sh &", dir.path());
+    let (mut child, control) = super::process::spawn(command).unwrap();
+    let leader = tokio::time::timeout(std::time::Duration::from_secs(5), child.inner_mut().wait()).await.unwrap().unwrap();
+    assert!(leader.success());
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !dir.path().join("child-ready.txt").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    control.terminate().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+    assert!(!dir.path().join("orphan-finished.txt").exists(), "The descendant must stop before it can write its output");
+}
+
 #[tokio::test]
 async fn release_streams_verified_file_and_webhook_is_filtered(){
     use axum::{Router,routing::any,extract::{Request,State},http::StatusCode,response::{IntoResponse,Response}};
@@ -185,7 +204,11 @@ async fn gitlab_and_nested_jenkins_jobs_share_the_provider_contract(){
     let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let base=format!("http://{}",listener.local_addr().unwrap());let server=tokio::spawn(async move{axum::serve(listener,Router::new().fallback(any(handler))).await.unwrap();});
     let dir=tempfile::tempdir().unwrap();let mut core=Core::open(dir.path().to_path_buf()).unwrap();Arc::get_mut(&mut core).unwrap().secrets=secrets::Secrets::memory();
     for provider in ["gitlab","jenkins"]{
-        let a=core.save_account(&json!({"provider":provider,"name":provider,"baseUrl":base,"username":"fixture","token":"fixture-token"})).await.unwrap();let projects=core.discover_projects(text(&a,"id")).await.unwrap();assert_eq!(projects.as_array().unwrap().len(),1);
+        let a=core.save_account(&json!({"provider":provider,"name":provider,"baseUrl":base,"username":"fixture","token":"fixture-token"})).await.unwrap();
+        let mut result=core.project_page(&json!({"accountId":a["id"]})).await.unwrap();
+        let mut projects=result["items"].as_array().unwrap().clone();
+        while result["hasNext"]==true {result=core.project_page(&json!({"accountId":a["id"],"page":result["page"].as_u64().unwrap()+1})).await.unwrap();projects.extend(result["items"].as_array().unwrap().clone());}
+        assert_eq!(projects.len(),1);
         let runs=core.list_runs(text(&projects[0],"id")).await.unwrap();assert_eq!(runs[0]["status"],"success");assert_eq!(runs[0]["provider"],provider);
         if provider=="jenkins"{assert_eq!(projects[0]["fullName"],"Folder/Application/feature%2Ftest");}
     }

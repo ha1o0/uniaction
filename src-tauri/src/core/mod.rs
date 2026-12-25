@@ -2,6 +2,7 @@ pub mod models;
 pub mod db;
 pub mod secrets;
 pub mod providers;
+pub mod projects;
 pub mod artifacts;
 pub mod local;
 pub mod notifications;
@@ -11,6 +12,8 @@ pub mod mcp;
 pub mod process;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod project_tests;
 use models::*;
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::{Arc, Mutex}, collections::HashMap};
@@ -28,6 +31,9 @@ pub struct Core {
     pub server_port:std::sync::atomic::AtomicU16,
     pub approval_lock:tokio::sync::Mutex<()>,
     pub refreshing: tokio::sync::Mutex<()>,
+    pub project_loading: tokio::sync::Mutex<()>,
+    pub api_locks: Mutex<HashMap<String,Arc<tokio::sync::Mutex<()>>>>,
+    pub api_cooldowns: Mutex<HashMap<String,i64>>,
     pub event_sender: tokio::sync::broadcast::Sender<Value>,
 }
 impl Core {
@@ -36,6 +42,7 @@ impl Core {
         let db = db::Db::open(&root.join("uniaction.sqlite3"))?;
         let core=Arc::new(Self {
             db, root, secrets: secrets::Secrets::new(),
+            project_loading: tokio::sync::Mutex::new(()), api_locks: Mutex::new(HashMap::new()), api_cooldowns: Mutex::new(HashMap::new()),
             client: reqwest::Client::builder().user_agent("Uniaction/0.1.0").redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(120)).build().map_err(|e|e.to_string())?,
             processes: Mutex::new(HashMap::new()), refreshing: tokio::sync::Mutex::new(()),
             cancelled:Mutex::new(std::collections::HashSet::new()),local_start:tokio::sync::Mutex::new(()),
@@ -82,9 +89,10 @@ impl Core {
             "snapshot"=>self.snapshot(),
             "refresh"=>self.refresh().await,
             "save_account"=>self.save_account(&a["input"]).await,
-            "remove_account"=>{let account=self.db.need("accounts",required(&a,"id")?)?;self.secrets.remove(text(&account,"secretRef"))?;self.db.delete("accounts",text(&account,"id"))?;Ok(Value::Null)},
+            "remove_account"=>{let _guard=self.project_loading.lock().await;let account=self.db.need("accounts",required(&a,"id")?)?;self.secrets.remove(text(&account,"secretRef"))?;self.db.delete("accounts",text(&account,"id"))?;Ok(Value::Null)},
             "check_account"=>self.check_account(required(&a,"accountId")?).await,
             "discover_projects"=>self.discover_projects(required(&a,"accountId")?).await,
+            "project_page"=>self.project_page(&a).await,
             "set_project_enabled"=>{let mut p=self.db.need("projects",required(&a,"id")?)?;p["enabled"]=json!(a["enabled"].as_bool().unwrap_or(false));self.db.put("projects",&p)?;Ok(Value::Null)},
             "list_runs"=>self.list_runs(required(&a,"projectId")?).await,
             "list_workflows"=>self.list_workflows(required(&a,"projectId")?).await,

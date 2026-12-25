@@ -3,6 +3,16 @@ use serde_json::Value;
 use std::sync::Arc;
 use tauri::{Emitter,Manager};
 
+struct DesktopState { tray_available: bool }
+
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
 #[tauri::command]
 async fn execute(app:tauri::AppHandle,state:tauri::State<'_,Arc<Core>>,operation:String,args:Value)->Result<Value> {
     use tauri_plugin_autostart::ManagerExt;
@@ -36,20 +46,37 @@ pub fn run() {
             let menu=tauri::menu::Menu::with_items(app,&[&show,&quit])?;
             let mut tray=tauri::tray::TrayIconBuilder::new().tooltip("Uniaction · Build & Release Hub").menu(&menu).on_menu_event(|app,event| {
                 match event.id.as_ref() {
-                    "show"=>if let Some(w)=app.get_webview_window("main"){let _=w.show();let _=w.unminimize();let _=w.set_focus();},
+                    "show"=>show_main_window(app),
                     "quit"=>app.exit(0),_=>(),
                 }
-            }).on_tray_icon_event(|tray,event| {if matches!(event,tauri::tray::TrayIconEvent::DoubleClick {..}) {if let Some(w)=tray.app_handle().get_webview_window("main"){let _=w.show();let _=w.set_focus();}}});
+            }).on_tray_icon_event(|tray,event| {if matches!(event,tauri::tray::TrayIconEvent::DoubleClick {..}) {show_main_window(tray.app_handle());}});
             if let Some(icon)=app.default_window_icon(){tray=tray.icon(icon.clone());}
-            tray.build(app)?;
+            let tray_available = match tray.build(app) {
+                Ok(_) => true,
+                Err(_) => {
+                    let _ = core.event("system", "warning", "系统托盘不可用", "关闭窗口时将退出应用。请检查桌面的托盘支持。", None);
+                    false
+                }
+            };
+            app.manage(DesktopState { tray_available });
+            // Keychain authorization can pause setup. Start navigation only once the core is ready.
+            let main_window = app.config().app.windows.iter().find(|window| window.label == "main")
+                .ok_or_else(|| std::io::Error::other("缺少主窗口配置"))?;
+            tauri::WebviewWindowBuilder::from_config(app, main_window)?.build()?;
             Ok(())
         })
         .on_window_event(|window,event| {
             if let tauri::WindowEvent::CloseRequested{api,..}=event {
                 let core=window.state::<Arc<Core>>();
-                if core.db.need("preferences","default").map(|v|v["closeToTray"]==true).unwrap_or(false) {api.prevent_close();let _=window.hide();}
+                let tray_available = window.state::<DesktopState>().tray_available;
+                if tray_available && core.db.need("preferences","default").map(|v|v["closeToTray"]==true).unwrap_or(false) {api.prevent_close();let _=window.hide();}
             }
         })
         .build(tauri::generate_context!()).expect("failed to build Uniaction")
-        .run(|app,event|{if matches!(event,tauri::RunEvent::Exit){app.state::<Arc<Core>>().stop_all();}});
+        .run(|app,event| match event {
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => show_main_window(app),
+            tauri::RunEvent::Exit => app.state::<Arc<Core>>().stop_all(),
+            _ => (),
+        });
 }

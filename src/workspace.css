@@ -79,6 +79,7 @@ button, input, select, textarea { font-size: 13px; }
 :focus-visible { outline: 2px solid var(--control); outline-offset: 2px; }
 input, select, textarea { border-color: var(--border-control); border-radius: 7px; padding: 7px 10px; }
 input:focus, select:focus, textarea:focus { border-color: var(--control); box-shadow: 0 0 0 2px var(--control-soft); }
+input:not([type=checkbox]):not([type=radio]):focus, select:focus, textarea:focus { outline: none; box-shadow: none; }
 input[type=checkbox] { accent-color: var(--control); }
 h1 { font-size: 19px; line-height: 1.4; font-weight: 600; letter-spacing: -.3px; }
 h2 { font-size: 13px; font-weight: 600; }
@@ -125,7 +126,7 @@ svg { flex-shrink: 0; }
 .topbar-actions { gap: 6px; }
 .global-search { width: 210px; padding: 5px 7px; border: 0; background: transparent; gap: 7px; }
 .global-search:focus-within { background: var(--surface-soft); }
-.global-search input { font-size: 12px; }
+.global-search input { font-size: 12px; border-radius: 0; }
 kbd { font-size: 10px; padding: 0 3px; border-color: var(--border-control); background: transparent; }
 .icon-btn { width: 28px; height: 28px; border-radius: 6px; }
 .bell-btn i { background: var(--brand); border-color: var(--sidebar); }
@@ -168,7 +169,7 @@ kbd { font-size: 10px; padding: 0 3px; border-color: var(--border-control); back
 .table-toolbar { padding: 12px 16px; gap: 12px; }
 .build-panel .table-toolbar { padding-inline: 0; }
 .filter-search { padding: 6px 9px; width: 260px; border-color: var(--border-control); }
-.filter-search input { font-size: 12px; }
+.filter-search input { font-size: 12px; border-radius: 0; }
 .table-toolbar select { font-size: 12px; height: 30px; padding: 5px 22px 5px 8px; }
 .sort-button { width: 30px; height: 30px; border-color: var(--border-control); }
 .sort-button.enabled { background: var(--selected); border-color: transparent; color: var(--text); }
