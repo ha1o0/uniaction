@@ -62,7 +62,8 @@ pub fn run() {
             // Keychain authorization can pause setup. Start navigation only once the core is ready.
             let main_window = app.config().app.windows.iter().find(|window| window.label == "main")
                 .ok_or_else(|| std::io::Error::other("缺少主窗口配置"))?;
-            tauri::WebviewWindowBuilder::from_config(app, main_window)?.build()?;
+            let window = tauri::WebviewWindowBuilder::from_config(app, main_window)?.build()?;
+            let _ = window.set_focus();
             Ok(())
         })
         .on_window_event(|window,event| {

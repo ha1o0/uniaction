@@ -27,11 +27,17 @@ impl Secrets {
         Ok(())
     }
     pub fn redact(&self,input:&str) -> String {
-        let mut output=input.to_string();
-        if let Ok(cache)=self.cache.lock() { for value in cache.values() { if value.len() >= 4 { output=output.replace(value,"[REDACTED]"); } } }
-        static PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-        let re=PATTERN.get_or_init(|| regex::Regex::new(r"(?i)(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|glpat-[A-Za-z0-9_-]+|(?:authorization|password|token|secret|x-amz-signature)[=: ]+[^\s,;]+)").expect("valid secret pattern"));
-        re.replace_all(&output,"[REDACTED]").to_string()
+        let extra: Vec<String> = self.cache.lock().map(|c| c.values().cloned().collect()).unwrap_or_default();
+        redact_with(input, &extra)
     }
+}
+pub fn redact_with(input: &str, extra_secrets: &[String]) -> String {
+    let mut output = input.to_string();
+    for value in extra_secrets {
+        if value.len() >= 4 { output = output.replace(value, "[REDACTED]"); }
+    }
+    static PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = PATTERN.get_or_init(|| regex::Regex::new(r"(?i)(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|glpat-[A-Za-z0-9_-]+|(?:authorization|password|token|secret|x-amz-signature)[=: ]+[^\s,;]+)").expect("valid secret pattern"));
+    re.replace_all(&output, "[REDACTED]").to_string()
 }
 impl Default for Secrets { fn default()->Self {Self::new()} }

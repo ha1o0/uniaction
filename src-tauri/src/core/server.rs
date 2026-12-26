@@ -30,8 +30,8 @@ async fn guard(State(s):State<HttpState>,r:Request,next:Next)->Response {
 }
 async fn execute(State(s):State<HttpState>,Json(input):Json<Value>)->Response {
     let op=text(&input,"operation");
-    if ["resolve_approval","connection_config"].contains(&op){return (StatusCode::FORBIDDEN,Json(json!({"error":"该操作仅允许在桌面工作台执行"}))).into_response();}
-    if op=="save_preferences" {let old=s.core.db.need("preferences","default").unwrap_or(Value::Null);if ["mcpEnabled","mcpAllowWrites","autostart"].iter().any(|key|old[*key]!=input["args"]["preferences"][*key]) {return (StatusCode::FORBIDDEN,Json(json!({"error":"MCP 权限与开机启动只允许在桌面端修改"}))).into_response();}}
+    if ["resolve_approval","connection_config","register_build_runner","remove_build_runner"].contains(&op){return (StatusCode::FORBIDDEN,Json(json!({"error":"该操作仅允许在桌面工作台执行"}))).into_response();}
+    if op=="save_preferences" {let old=s.core.db.need("preferences","default").unwrap_or(Value::Null);if ["mcpEnabled","mcpAllowWrites","autostart","agentLanEnabled","agentLanPort"].iter().any(|key|old[*key]!=input["args"]["preferences"][*key]) {return (StatusCode::FORBIDDEN,Json(json!({"error":"MCP 权限、开机启动与执行器监听只允许在桌面端修改"}))).into_response();}}
     match s.core.dispatch(op,input["args"].clone()).await {
         Ok(v)=>Json(json!({"result":v})).into_response(),Err(e)=>(StatusCode::BAD_REQUEST,Json(json!({"error":e}))).into_response(),
     }

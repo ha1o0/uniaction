@@ -1,4 +1,4 @@
-import type { Account, AccountInput, Approval, Artifact, BuildRun, DeployTarget, Json, LocalTask, LogLine, NotificationRule, Preferences, ProjectPage, ProjectPageInput, ProjectSource, RefreshResult, ReleaseInput, Snapshot, Workflow } from './models';
+import type { Account, AccountInput, AgentServerStatus, Approval, Artifact, BuildProfile, BuildRun, BuildRunner, DeployTarget, Json, LocalTask, LogLine, NotificationRule, PipelinePlanInput, PipelineRun, Preferences, ProjectPage, ProjectPageInput, ProjectSource, RefreshResult, RegisteredRunner, ReleaseInput, Snapshot, TargetPlatform, Workflow } from './models';
 
 /** Only the runtime adapter knows about Tauri, HTTP, native dialogs and the OS. */
 export interface RuntimeAdapter {
@@ -56,5 +56,16 @@ export interface WorkspaceService {
   savePreferences(preferences: Preferences): Promise<Preferences>;
   resolveApproval(id: string, approve: boolean): Promise<Approval>;
   connectionConfig(kind: 'mcp' | 'web'): Promise<Json>;
+  saveBuildProfile(profile: Omit<BuildProfile, 'id'> & { id?: string }): Promise<BuildProfile>;
+  removeBuildProfile(id: string): Promise<void>;
+  registerBuildRunner(runner: { name: string; label: string; platform: TargetPlatform }): Promise<RegisteredRunner>;
+  updateBuildRunner(id: string, disabled: boolean): Promise<BuildRunner>;
+  removeBuildRunner(id: string): Promise<void>;
+  createPipelinePlan(plan: PipelinePlanInput): Promise<PipelineRun>;
+  pipelineDetail(id: string): Promise<PipelineRun>;
+  pipelineAction(id: string, action: 'start' | 'resume' | 'approve' | 'cancel'): Promise<PipelineRun>;
+  retryPipelineJob(runId: string, jobId: string): Promise<PipelineRun>;
+  pipelineLogs(jobId: string, attempt?: number, after?: number, limit?: number): Promise<LogLine[]>;
+  agentServerStatus(): Promise<AgentServerStatus>;
   runtime: RuntimeAdapter;
 }

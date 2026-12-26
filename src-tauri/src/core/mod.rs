@@ -3,6 +3,9 @@ pub mod db;
 pub mod secrets;
 pub mod providers;
 pub mod projects;
+pub mod pipelines;
+pub mod agent_server;
+pub mod runner;
 pub mod artifacts;
 pub mod local;
 pub mod notifications;
@@ -14,6 +17,12 @@ pub mod process;
 mod tests;
 #[cfg(test)]
 mod project_tests;
+#[cfg(test)]
+mod pipeline_tests;
+#[cfg(test)]
+mod runner_tests;
+#[cfg(test)]
+mod agent_tests;
 use models::*;
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::{Arc, Mutex}, collections::HashMap};
@@ -28,6 +37,8 @@ pub struct Core {
     pub local_start: tokio::sync::Mutex<()>,
     pub deploy_lock:tokio::sync::Mutex<()>,
     pub server:tokio::sync::Mutex<Option<server::ServerHandle>>,
+    pub agent_server:tokio::sync::Mutex<Option<agent_server::AgentServerHandle>>,
+    pub pipeline_lock:tokio::sync::Mutex<()>,
     pub server_port:std::sync::atomic::AtomicU16,
     pub approval_lock:tokio::sync::Mutex<()>,
     pub refreshing: tokio::sync::Mutex<()>,
@@ -47,7 +58,7 @@ impl Core {
             processes: Mutex::new(HashMap::new()), refreshing: tokio::sync::Mutex::new(()),
             cancelled:Mutex::new(std::collections::HashSet::new()),local_start:tokio::sync::Mutex::new(()),
             deploy_lock:tokio::sync::Mutex::new(()),
-            server:tokio::sync::Mutex::new(None),server_port:std::sync::atomic::AtomicU16::new(19421),approval_lock:tokio::sync::Mutex::new(()),
+            server:tokio::sync::Mutex::new(None),agent_server:tokio::sync::Mutex::new(None),pipeline_lock:tokio::sync::Mutex::new(()),server_port:std::sync::atomic::AtomicU16::new(19421),approval_lock:tokio::sync::Mutex::new(()),
             event_sender: tokio::sync::broadcast::channel(128).0,
         });
         for run in core.db.all("build_runs")? {
@@ -70,13 +81,15 @@ impl Core {
     pub fn snapshot(&self)->Result<Value> {
         let mut approvals=self.db.all("approvals")?;
         for item in &mut approvals { if let Some(o)=item.as_object_mut(){o.remove("args");o.remove("bindings");o.remove("requestKey");} }
-        Ok(json!({"accounts":self.db.all("accounts")?,"projects":self.db.all("projects")?,"runs":self.db.all("build_runs")?,"artifacts":self.db.all("artifacts")?,"localTasks":self.db.all("local_tasks")?,"targets":self.db.all("deploy_targets")?,"deployments":self.db.all("deployments")?,"notificationRules":self.db.all("notification_rules")?,"events":self.db.all("events")?,"approvals":approvals,"preferences":self.db.need("preferences","default")?}))
+        Ok(json!({"accounts":self.db.all("accounts")?,"projects":self.db.all("projects")?,"runs":self.db.all("build_runs")?,"artifacts":self.db.all("artifacts")?,"localTasks":self.db.all("local_tasks")?,"targets":self.db.all("deploy_targets")?,"deployments":self.db.all("deployments")?,"notificationRules":self.db.all("notification_rules")?,"events":self.db.all("events")?,"approvals":approvals,"preferences":self.db.need("preferences","default")?,"pipelines":self.pipeline_snapshot()?}))
     }
     pub fn start_background(self:&Arc<Self>){
         self.start_notifications();let core=self.clone();
         tokio::spawn(async move{loop {
             if let Err(e)=core.sync_server().await{let _=core.event("system","error","本机服务启动失败",&e,None);}
+            if let Err(e)=core.sync_agent_server().await{let _=core.event("system","error","执行器监听启动失败",&e,None);}
             if !core.db.all("accounts").unwrap_or_default().is_empty(){let _=core.refresh().await;}
+            let _=core.reconcile_pipelines().await;
             let interval=core.db.need("preferences","default").ok().and_then(|v|v["pollIntervalSeconds"].as_u64()).unwrap_or(30).clamp(15,3600);
             tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
         }});
@@ -114,14 +127,27 @@ impl Core {
             "connection_config"=>self.connection_config(required(&a,"kind")?),
             "reveal"=>{let path=std::path::PathBuf::from(required(&a,"path")?).canonicalize().map_err(|_|"文件不存在")?;check(self.db.all("artifacts")?.iter().any(|v|v["localPath"].as_str().and_then(|p|std::path::Path::new(p).canonicalize().ok()).is_some_and(|p|p==path)),"仅允许打开已登记的产物目录")?;open::that(path.parent().ok_or("文件路径错误")?).map_err(|e|e.to_string())?;Ok(Value::Null)},
             "save_notification_rule"=>self.save_notification_rule(&a["rule"]),
+            "save_build_profile"=>self.save_build_profile(&a["profile"]),
+            "remove_build_profile"=>{self.db.delete("build_profiles",required(&a,"id")?)?;Ok(Value::Null)},
+            "register_build_runner"=>self.register_build_runner(&a["runner"]),
+            "update_build_runner"=>self.update_build_runner(required(&a,"id")?,a["disabled"]==true),
+            "remove_build_runner"=>{self.db.delete("build_runners",required(&a,"id")?)?;Ok(Value::Null)},
+            "create_pipeline_plan"=>self.create_pipeline_plan(&a["plan"]).await,
+            "pipeline_detail"=>self.pipeline_detail(required(&a,"id")?),
+            "pipeline_action"=>self.pipeline_action(required(&a,"id")?,required(&a,"action")?).await,
+            "retry_pipeline_job"=>self.retry_pipeline_job(required(&a,"runId")?,required(&a,"jobId")?),
+            "pipeline_logs"=>self.db.pipeline_logs(required(&a,"jobId")?,a["attempt"].as_i64().unwrap_or(1),a["after"].as_i64().unwrap_or(0),a["limit"].as_i64().unwrap_or(1000)),
+            "agent_server_status"=>self.agent_server_status(),
             "remove_notification_rule"=>{let rule=self.db.need("notification_rules",required(&a,"id")?)?;if !text(&rule,"secretRef").is_empty(){self.secrets.remove(text(&rule,"secretRef"))?;}self.db.delete("notification_rules",text(&rule,"id"))?;Ok(Value::Null)},
             "save_preferences"=>{
                 let mut p=a["preferences"].clone();p["id"]=json!("default");
                 check(["light","dark","catppuccin","tokyo","nord","gruvbox"].contains(&text(&p,"theme")),"无效主题")?;
                 check((15..=3600).contains(&p["pollIntervalSeconds"].as_i64().unwrap_or(0)),"轮询间隔须为 15–3600 秒")?;
+                if let Some(port)=p.get("agentLanPort").and_then(Value::as_i64){check((1024..=65535).contains(&port),"执行器监听端口须为 1024–65535")?;}
                 let previous=self.db.need("preferences","default")?;
                 self.db.put("preferences",&p)?;
                 if let Err(e)=self.sync_server().await{self.db.put("preferences",&previous)?;return Err(e);}
+                if let Err(e)=self.sync_agent_server().await{self.db.put("preferences",&previous)?;let _=self.sync_server().await;return Err(e);}
                 Ok(p)
             },
             _=>Err(format!("未知操作：{op}")),

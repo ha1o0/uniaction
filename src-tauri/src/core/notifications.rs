@@ -33,7 +33,7 @@ impl Core {
         let run=event["runId"].as_str().and_then(|id|self.db.get("build_runs",id).ok().flatten());
         for rule in self.db.all("notification_rules")?.iter().filter(|r|r["enabled"]==true) {
             let f=&rule["filters"];
-            let event_key=match (text(event,"kind"),text(event,"level")){("build","success")=>"build.success",("build","error")=>"build.failed",("artifact","success")=>"artifact.ready",("deploy","success")=>"deploy.success",("deploy","error")=>"deploy.failed",_=>continue};
+            let event_key=match (text(event,"kind"),text(event,"level")){("build","success")=>"build.success",("build","error")=>"build.failed",("artifact","success")=>"artifact.ready",("deploy","success")=>"deploy.success",("deploy","error")=>"deploy.failed",("approval","warning")=>"pipeline.waiting_approval",_=>continue};
             if !f["events"].as_array().is_some_and(|v|v.iter().any(|v|v==event_key)){continue;}
             if ["accountId","projectId","branch"].iter().any(|key|!text(f,key).is_empty() && run.as_ref().map(|r|text(r,key)).unwrap_or("")!=text(f,key)){continue;}
             let message=format!("{}\n{}",text(event,"title"),text(event,"detail"));

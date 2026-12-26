@@ -10,11 +10,12 @@ impl Db {
         c.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
         c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;").map_err(|e| e.to_string())?;
         let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(|e| e.to_string())?;
-        check(version <= 2, "数据库版本高于当前程序，请使用更新版本")?;
-        if version < 2 {
+        check(version <= 3, "数据库版本高于当前程序，请使用更新版本")?;
+        if version < 3 {
             let tx = c.transaction().map_err(|e| e.to_string())?;
-            if version == 0 {tx.execute_batch(include_str!("../../migrations/001_initial.sql")).map_err(|e| e.to_string())?;}
-            tx.execute_batch(include_str!("../../migrations/002_project_pages.sql")).map_err(|e| e.to_string())?;
+            if version == 0 { tx.execute_batch(include_str!("../../migrations/001_initial.sql")).map_err(|e| e.to_string())?; }
+            if version < 2 { tx.execute_batch(include_str!("../../migrations/002_project_pages.sql")).map_err(|e| e.to_string())?; }
+            tx.execute_batch(include_str!("../../migrations/003_pipelines.sql")).map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
         }
         let db = Self { connection: Mutex::new(c) };
@@ -22,12 +23,21 @@ impl Db {
         Ok(db)
     }
     fn table(table: &str) -> Result<&str> {
-        check(["accounts","projects","project_pages","build_runs","artifacts","local_tasks","deploy_targets","notification_rules","preferences","events","approvals","deployments"].contains(&table), "未知数据表")?;
+        check(["accounts","projects","project_pages","build_runs","artifacts","local_tasks","deploy_targets","notification_rules","preferences","events","approvals","deployments","build_profiles","build_runners","pipeline_runs","pipeline_jobs","pipeline_events"].contains(&table), "未知数据表")?;
         Ok(table)
     }
     pub fn all(&self, table: &str) -> Result<Vec<Value>> {
         let table = Self::table(table)?;
-        let order = match table { "build_runs" => " ORDER BY started_at DESC LIMIT 1000", "artifacts" => " ORDER BY created_at DESC LIMIT 5000", "events" => " ORDER BY created_at DESC LIMIT 500", "approvals" | "deployments" => " ORDER BY created_at DESC LIMIT 100", _ => " ORDER BY rowid" };
+        let order = match table {
+            "build_runs" => " ORDER BY started_at DESC LIMIT 1000",
+            "artifacts" => " ORDER BY created_at DESC LIMIT 5000",
+            "events" => " ORDER BY created_at DESC LIMIT 500",
+            "approvals" | "deployments" => " ORDER BY created_at DESC LIMIT 100",
+            "pipeline_runs" => " ORDER BY created_at DESC LIMIT 200",
+            "pipeline_events" => " ORDER BY created_at DESC LIMIT 500",
+            "pipeline_jobs" => " ORDER BY kind DESC, platform ASC",
+            _ => " ORDER BY rowid",
+        };
         let c = self.connection.lock().map_err(|e| e.to_string())?;
         let mut stmt = c.prepare(&format!("SELECT data_json FROM {table}{order}")).map_err(|e| e.to_string())?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
@@ -64,6 +74,11 @@ impl Db {
             "events" => c.execute("INSERT INTO events(id,created_at,data_json) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET data_json=excluded.data_json", params![id,text(v,"createdAt"),raw]),
             "approvals" => c.execute("INSERT INTO approvals(id,operation,status,created_at,args_json,data_json) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET status=excluded.status,data_json=excluded.data_json", params![id,text(v,"operation"),text(v,"status"),text(v,"createdAt"),v["args"].to_string(),raw]),
             "deployments" => c.execute("INSERT INTO deployments(id,artifact_id,target_id,status,created_at,data_json) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET status=excluded.status,data_json=excluded.data_json", params![id,text(v,"artifactId"),text(v,"targetId"),text(v,"status"),text(v,"createdAt"),raw]),
+            "build_profiles" => c.execute("INSERT INTO build_profiles(id,account_id,project_id,kind,platform,enabled,data_json) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id,project_id=excluded.project_id,kind=excluded.kind,platform=excluded.platform,enabled=excluded.enabled,data_json=excluded.data_json", params![id,v["accountId"].as_str(),v["projectId"].as_str(),text(v,"kind"),text(v,"platform"),v["enabled"]==true,raw]),
+            "build_runners" => c.execute("INSERT INTO build_runners(id,label,platform,token_hash,disabled,last_seen_at,data_json) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id) DO UPDATE SET label=excluded.label,platform=excluded.platform,disabled=excluded.disabled,last_seen_at=excluded.last_seen_at,data_json=excluded.data_json", params![id,text(v,"label"),text(v,"platform"),text(v,"tokenHash"),v["disabled"]==true,v["lastSeenAt"].as_str(),raw]),
+            "pipeline_runs" => c.execute("INSERT INTO pipeline_runs(id,request_id,request_hash,mode,version,build_number,dependency_run_id,status,create_tags,created_at,data_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(id) DO UPDATE SET status=excluded.status,data_json=excluded.data_json", params![id,text(v,"requestId"),text(v,"requestHash"),text(v,"mode"),text(v,"version"),text(v,"buildNumber"),v["dependencyRunId"].as_str(),text(v,"status"),v["createTags"]==true,text(v,"createdAt"),raw]),
+            "pipeline_jobs" => c.execute("INSERT INTO pipeline_jobs(id,run_id,profile_id,kind,platform,source_sha,tag,status,attempt,runner_id,lease_hash,lease_until,external_id,data_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) ON CONFLICT(id) DO UPDATE SET status=excluded.status,attempt=excluded.attempt,runner_id=excluded.runner_id,lease_hash=excluded.lease_hash,lease_until=excluded.lease_until,external_id=excluded.external_id,data_json=excluded.data_json", params![id,text(v,"runId"),v["profileId"].as_str(),text(v,"kind"),text(v,"platform"),text(v,"sourceSha"),text(v,"tag"),text(v,"status"),v["attempt"].as_i64().unwrap_or(1),v["runnerId"].as_str(),v["leaseHash"].as_str(),v["leaseUntil"].as_str(),v["externalId"].as_str(),raw]),
+            "pipeline_events" => c.execute("INSERT INTO pipeline_events(id,run_id,job_id,created_at,data_json) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET data_json=excluded.data_json", params![id,text(v,"runId"),v["jobId"].as_str(),text(v,"createdAt"),raw]),
             _ => c.execute(&format!("INSERT INTO {table}(id,data_json) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET data_json=excluded.data_json"), params![id,raw]),
         };
         result.map(|_| ()).map_err(|e| e.to_string())
@@ -107,5 +122,51 @@ impl Db {
         let rows=stmt.query_map(params![run_id,after.max(0),limit.clamp(1,2000)],|r| Ok(json!({"seq":r.get::<_,i64>(0)?,"stream":r.get::<_,String>(1)?,"text":r.get::<_,String>(2)?}))).map_err(|e|e.to_string())?;
         let lines: std::result::Result<Vec<_>,_> = rows.collect();
         Ok(json!(lines.map_err(|e|e.to_string())?))
+    }
+    pub fn pipeline_run_by_request_id(&self, request_id: &str) -> Result<Option<Value>> {
+        use rusqlite::OptionalExtension;
+        let c = self.connection.lock().map_err(|e| e.to_string())?;
+        let raw: Option<String> = c.query_row("SELECT data_json FROM pipeline_runs WHERE request_id=?1", [request_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+        match raw {
+            Some(s) => Ok(Some(serde_json::from_str(&s).map_err(|e| e.to_string())?)),
+            None => Ok(None),
+        }
+    }
+    pub fn pipeline_jobs_for_run(&self, run_id: &str) -> Result<Vec<Value>> {
+        let c = self.connection.lock().map_err(|e| e.to_string())?;
+        let mut stmt = c.prepare("SELECT data_json FROM pipeline_jobs WHERE run_id=?1 ORDER BY kind DESC, platform ASC").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([run_id], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+        rows.map(|r| serde_json::from_str(&r.map_err(|e| e.to_string())?).map_err(|e| e.to_string())).collect()
+    }
+    pub fn pipeline_events_for_run(&self, run_id: &str) -> Result<Vec<Value>> {
+        let c = self.connection.lock().map_err(|e| e.to_string())?;
+        let mut stmt = c.prepare("SELECT data_json FROM pipeline_events WHERE run_id=?1 ORDER BY created_at DESC LIMIT 200").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([run_id], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+        rows.map(|r| serde_json::from_str(&r.map_err(|e| e.to_string())?).map_err(|e| e.to_string())).collect()
+    }
+    pub fn append_pipeline_logs(&self, job_id: &str, attempt: i64, lines: &[(i64, String, String)]) -> Result<()> {
+        if lines.is_empty() { return Ok(()); }
+        let mut c = self.connection.lock().map_err(|e| e.to_string())?;
+        let tx = c.transaction().map_err(|e| e.to_string())?;
+        for (seq, stream, text) in lines {
+            tx.execute("INSERT OR IGNORE INTO pipeline_logs(job_id,attempt,seq,stream,text) VALUES(?1,?2,?3,?4,?5)", params![job_id, attempt, seq, stream, text]).map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+    pub fn pipeline_logs(&self, job_id: &str, attempt: i64, after: i64, limit: i64) -> Result<Value> {
+        let c = self.connection.lock().map_err(|e| e.to_string())?;
+        let mut stmt = c.prepare("SELECT seq,stream,text FROM pipeline_logs WHERE job_id=?1 AND attempt=?2 AND seq>?3 ORDER BY seq LIMIT ?4").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![job_id, attempt.max(1), after, limit.clamp(1, 2000)], |r| Ok(json!({"seq":r.get::<_,i64>(0)?,"stream":r.get::<_,String>(1)?,"text":r.get::<_,String>(2)?}))).map_err(|e| e.to_string())?;
+        let lines: std::result::Result<Vec<_>, _> = rows.collect();
+        Ok(json!(lines.map_err(|e| e.to_string())?))
+    }
+    pub fn runner_by_token_hash(&self, token_hash: &str) -> Result<Option<Value>> {
+        use rusqlite::OptionalExtension;
+        let c = self.connection.lock().map_err(|e| e.to_string())?;
+        let raw: Option<String> = c.query_row("SELECT data_json FROM build_runners WHERE token_hash=?1", [token_hash], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+        match raw {
+            Some(s) => Ok(Some(serde_json::from_str(&s).map_err(|e| e.to_string())?)),
+            None => Ok(None),
+        }
     }
 }

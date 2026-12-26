@@ -1,5 +1,110 @@
 # 验证记录
 
+## 产物中心与活动记录同步紧凑固定布局 — 2026-12-26
+
+- **布局同步（`src/App.tsx`、`src/features/Artifacts.tsx`、`src/features/Activity.tsx`、`src/workspace.css`）**：
+  - `App.tsx` 将 `page-body-fixed` 扩展至 `builds`、`artifacts`、`activity` 三页。
+  - **产物中心**：复用 `.builds-layout` / `.builds-header` / `.builds-toolbar` / `.build-panel`，第 1 行合并标题 + 内联统计（`全部 / 本地 / 体积`）+ `SHA-256 校验` + `导入本地产物`，第 2 行保留来源标签页与搜索框（移除重复的来源下拉框）；表格独立滚动且表头 sticky 固定无穿透，底部保留统计栏。
+  - **活动记录**：第 1 行合并标题 + 动态/待审批计数 + `保留最近 500 条`；待审批卡片限制 `max-height: 28vh` 可滚动避免挤压时间线；第 2 行为事件类型标签页与搜索框，`.activity-timeline` 独立滚动且条目紧凑化。
+- **验证**：
+  - `npm run build`、`npm test`（**2/2**）、`npm run test:e2e`（**6/6**）全部通过。
+  - `1280×720` 滚动实测：`产物中心` `scrollerH = 532px`、`bodyScrollTop = 0`、`thead th` 固定在 `143.796875px`；`活动记录` `scrollerH = 531px`、`bodyScrollTop = 0`；目视检查 `artifacts-compact-720.png` 与 `activity-compact-720.png` 无像素穿透。
+
+## 构建总览上下区块紧凑化 — 2026-12-26
+
+- **布局优化（`src/features/Builds.tsx`、`src/workspace.css`）**：
+  - 顶部由 5 行合并为 2 行：
+    - 第 1 行合并标题 `构建总览`、内联统计（`全部` / `运行中` / `失败` / `成功率`）、同步周期提示与 `同步状态` / `触发构建` 按钮；移除冗余副标题与重复的 `最近构建` 行。
+    - 第 2 行合并状态标签页、搜索框、账号/项目筛选与优先级排序按钮（窄屏自动换行）。
+  - 底部合并压缩为单行：
+    - 表底统计栏收紧内边距；`项目概况` 改为单行可点击项目芯片（再次点击取消筛选，含状态图标与分支 tooltip），`最近活动` 改为单行标题 + 摘要 + 时间。
+  - 构建列表行垂直内边距收紧至 `10px`，矮屏回退阈值降至 `max-height: 620px`。
+- **验证**：
+  - `npm run build`、`npm test`（**2/2**）、`npm run test:e2e`（**6/6**）全部通过。
+  - 20 条构建记录实测：`1440×940` 列表高度由 **`309px` → `705px`**（显示 11+ 行）；`1280×720` 列表高度由 **`89px` → `485px`**（显示 8 行，无外层滚动）；表头固定无像素穿透。目视确认 `builds-compact-1440.png` 与 `builds-compact-720.png`。
+
+## 构建总览固定顶部与列表独立滚动 — 2026-12-26
+
+- **布局改动（`src/App.tsx`、`src/features/Builds.tsx`、`src/workspace.css`）**：
+  - 仅在 `page === 'builds'` 时为 `.page-body` 添加 `page-body-fixed`（`display: flex; flex-direction: column; overflow: hidden;`），不影响其他页面滚动行为。
+  - 将 `Builds` 包裹在 `.builds-layout` 中，固定 `.page-heading`、`.build-summary`、`.build-panel > .section-heading`、`.build-tabs`、`.table-toolbar`、`.table-footer` 与 `.bottom-panels`，仅 `.build-panel > .table-scroll` 独立滚动。
+  - 将 `.build-panel .runs-table` 改为 `border-collapse: separate; border-spacing: 0;`，`thead th` 使用 `position: sticky; top: 0; z-index: 2; background: var(--surface-soft);`，修复滚动时表头上方露出行边缘像素的问题。
+  - 在 `max-height: 780px` 的较矮窗口下优雅回退为 `.page-body-fixed` 可滚动且 `.table-scroll` 保留 `max-height: 55vh`，避免列表被底部概况压缩至单行。
+- **验证**：
+  - `npm run build`、`npm test`（**2/2**）、`npm run test:e2e`（**6/6**）全部通过。
+  - 20 条构建记录 Playwright 滚动实测（`1440×940` 与 `1280×720`）：滚动 `scroller.scrollTop = 400` 后 `bodyScrollTop` 保持 `0`、`thead th` 位置像素不变（`334.5625px`）；目视确认两张截图均无表头上方像素穿透，矮屏下保留 5+ 行列表高度。
+
+## 搜索框光标与全局可点击指针修复 — 2026-12-26
+
+- **全局样式（`src/workspace.css`）**：
+  - 统一覆盖所有可交互元素的悬停指针：为 `button:not(:disabled)`、`[role=button]`、`[role=switch]`、`a[href]`、`select:not(:disabled)`、`input[type=checkbox|radio]` 与 `label.check-line` 显式设置 `cursor: pointer`，禁用态（含 `label.check-line:has(input:disabled)`）统一为 `cursor: not-allowed`。
+  - 显式设置 `input, textarea { caret-color: var(--text); }`；为 `.global-search input` 和 `.filter-search input` 增加 `padding: 0 2px;`（避免 macOS WKWebView 在 `padding: 0` + `overflow: clip` 下裁剪起始位置的闪烁光标），同时收窄容器 `gap` 至 `5px` 保持视觉对齐；补充 `.filter-search:focus-within { border-color: var(--control); }` 焦点边框反馈。
+- **桌面窗口聚焦（`src-tauri/src/desktop.rs`）**：
+  - 在 `setup` 中 `WebviewWindowBuilder::from_config(...).build()?` 之后调用 `let _ = window.set_focus();`，降低 macOS 窗口刚创建/钥匙串授权返回后 WKWebView 未拿到 first responder 导致悬停指针和光标异常的概率。
+- **验证**：
+  - `npm run build`、`npm test`（**2/2**）、`npm run test:e2e`（**6/6**）与 `cargo check --all-targets` 全部通过；计算样式校验确认 32 个启用交互元素均为 `cursor: pointer`、2 个禁用按钮为 `cursor: not-allowed`，`.global-search input` / `.filter-search input` 均为 `border-radius: 0px`、`padding: 0px 2px`、显式 `caret-color`，`.filter-search:focus-within` 边框为 `var(--control)`。
+  - 重新构建 [Uniaction.app](file:///Users/smile/workspace/uniaction/src-tauri/target/release/bundle/macos/Uniaction.app)（27.55 MiB，Rust release 耗时 49.64 秒），校验 `dist` 逐文件一致并完成 ad hoc 签名验证，已重启新包（PID 78101）。
+- **未覆盖项**：真实 macOS 桌面窗口内的光标闪烁与 hover 指针手感需由用户在重启后的新包中实机确认。
+
+## 监控仓库选择器：限定当前账号范围、更新倒序与筛选排序 — 2026-12-26
+
+- **后端（`src-tauri/src/core/projects.rs`）**：
+  - 默认排序改为按更新时间倒序：GitHub 使用 `user/repos?affiliation=...&sort=updated&direction=desc`（支持 `updated` / `pushed` / `name`），GitLab 使用 `projects?membership=true&order_by=last_activity_at&sort=desc`（常规 `page` + `x-next-page` 分页，并正确处理末页空 `x-next-page` 头）。
+  - 移除 GitHub 全局 `search/repositories` 调用：搜索时仅扫描当前账号有权限的 `user/repos`（按范围复用缓存页面，带 `MAX_SCAN_PAGES = 20` 上限与 ETag `304` 校验），在本地执行关键词匹配、可见性过滤与排序，杜绝搜出全站无关公开仓库。
+  - 缓存仓库记录新增可选字段 `updatedAt`、`pushedAt`、`visibility`、`archived`、`ownerLogin`、`isOwner`，保留既有 `enabled` 与 `groupTag`；缓存键升级至 `v2`（无需数据库结构迁移），支持本地 `scope=enabled`（已监控）零请求筛选。
+  - GitLab `scope=member` 基于 `membership=true` 结果本地剔除 `isOwner=true` 仓库；`scope=owner` 与 `visibility` 透传至服务端参数。
+- **前端（`src/core/models.ts`、`src/components/ProjectPicker.tsx`、`src/features.css`）**：
+  - 新增范围分段按钮（`全部` / `我的` / `协作与组织` / `已监控`；Jenkins 仅展示 `全部` / `已监控`）、可见性下拉（`全部可见性` / `私有` / `公开`）与排序下拉（`最近更新` / `最近推送` [GitHub] / `名称 A–Z`）。
+  - 搜索仍保持显式 Enter/点击提交，输入时不触发请求；私有仓库显示锁图标，副标题显示分支与相对更新时间。
+- **测试与验证**：
+  - `src-tauri/src/core/project_tests.rs` 覆盖 GitHub 默认倒序、仅扫 `user/repos` 搜索、缓存复用、本地 `enabled` 筛选、GitLab 过滤/排序/安全分页、304 与刷新保留监控状态、不可信 `Link` 拦截与限流冷却。
+  - `tests/workspace.spec.ts` 扩展验证范围按钮、可见性/排序下拉、手动搜索、重置与缓存状态，并查看了 `test-results/project-picker.png` 截图。
+  - `npm run core:check`、`npm run core:test`（**27/27**）、`npx tsc --noEmit && npm run build`、`npm test`（**2/2**）、`npm run test:e2e`（**6/6**）全部通过。
+- 重新构建 macOS release 包 [Uniaction.app](file:///Users/smile/workspace/uniaction/src-tauri/target/release/bundle/macos/Uniaction.app)（27.55 MiB，Rust release 耗时 58.07 秒；包内含新版 `uniaction`、`uniaction-server` 与 `uniaction-runner`，`dist` 资源逐文件一致），完成 ad hoc 签名并通过 `codesign --verify --deep --strict --verbose=2`，已关闭旧进程并启动新包（PID 68720）。
+- **未覆盖项**：自动化接口检查均基于本机 loopback HTTP fixture 验证，真实账号实测待用户在新包中确认。
+
+## 通用构建矩阵 Phase 4（门禁通知、产物库与发布闭环） — 2026-12-25
+
+- 在 `src-tauri/src/core/pipelines.rs` 的 `refresh_pipeline_run` 中仅于状态**变更**时派发工作区事件（`waiting_approval` → `approval/warning`，`succeeded` → `build/success`，`failed` → `build/error`），避免重复轮询产生重复通知；在 `src-tauri/src/core/notifications.rs` 中将 `approval/warning` 映射为 `pipeline.waiting_approval` 通知规则事件；在 `src/App.tsx` 左侧“构建矩阵”导航上显示待确认门禁数量徽标。
+- 扩展 `src/core/models.ts` 中 `Artifact` 的可选流水线字段，并更新 `src/features/Artifacts.tsx` 与 `src/features/Pipelines.tsx`：
+  - 严格保持“构建成功 ≠ 自动发布”；已同步的 `package` 产物在计划详情“来源与依赖”和“产物中心”均可直接打开既有 `DeployDialog`（保留二次确认与哈希校验）。
+  - GitHub Actions 远端产物（带 `externalUrl`）渲染“打开”外链按钮；尚未上传到控制面的执行器本地产物（`storageState: "runner"`）显式标记“执行器本地”，避免触发无效的本机路径操作或下载请求。
+- 新增通用接入文档 `docs/RECIPES.md`，说明 `runner.json`、`UNIACTION_BUILD_*` 环境变量、`adopted-dependencies.json` 回执、`uniaction-runner` 三种运行模式与 GitHub Actions 主动轮询约定。
+- `node scripts/with-rust.mjs cargo check --manifest-path src-tauri/Cargo.toml --all-targets --locked`、`npm run core:test -- --locked`（**27/27**，新增 `waiting_approval` 通知事件去重断言）、`npm run build`、`npm test`（**2/2**）、`npm run test:e2e`（**6/6**，新增流水线产物打开 `DeployDialog` 与远端产物外链回归）及 `git diff --check` 全部通过。
+- 重新构建 macOS release 包 `Uniaction.app`（27.45 MiB，Rust release 耗时 48.70 秒；包内含 `uniaction-server` 与 4.5 MB 的 `uniaction-runner`，9 个前端资源与 `dist` 逐文件一致）与独立 `src-tauri/target/release/uniaction-runner`（耗时 22.46 秒），完成 ad hoc 签名并通过 `codesign --verify --deep --strict --verbose=2`。已启动新包（PID 54596），因重签名触发 macOS 钥匙串授权弹窗（`SecurityAgent` 在前台），待用户授权后打开主窗口。
+- 说明：本阶段全部自动化检查使用受控 fixture 与本机 mock HTTP 服务，尚未在真实多端工具链、局域网 Windows 构建机或真实远端 GitHub Actions / 发布目标上联调。
+
+## 通用构建矩阵 Phase 3（局域网 Agent API 与 GitHub Actions 主动轮询） — 2026-12-25
+
+- 新增 `src-tauri/src/core/agent_server.rs` 与独立监听句柄：默认关闭（`agentLanEnabled: false`，默认端口 `19422`），Web 与 MCP 仍锁死 `127.0.0.1`；手动开启后仅在独立端口挂载 `/api/v1/build-agent/*`，并强制校验 `ConnectInfo` 来源 IP（仅放行回环、RFC1918、link-local 与 Tailscale `100.64.0.0/10`）及执行器 Bearer Token 的 SHA-256 哈希（常时间比较，禁用执行器立即拒绝）。`server.rs` 禁止 Web 会话修改 `agentLanEnabled` 与 `agentLanPort`。
+- 实现完整的单槽租约协议：`GET /identity`、`POST /heartbeat`、`POST /claim`、`POST /jobs/{id}/report`、`PUT/GET /artifacts/{id}/data`（流式上传至临时文件校验字节数与 SHA-256 后原子落盘并标记 `stored: true`）。`uniaction-runner` 补充了跨执行器依赖产物按需下载与校验逻辑。
+- 在 `src-tauri/src/core/pipelines.rs` 中新增 `reconcile_pipelines` 并接入后台轮询：回收过期租约（置 `interrupted`）、按 `runnerLabel` 串行 dispatch GitHub Actions 工作流、按 `request_id` 关联运行记录、去重同步 jobs/steps 进度到 `pipeline_logs`、自动抓取非过期远端 Artifact 元数据与 `sha256` digest（标记 `storageState: "remote"`）、支持远端取消。
+- 在 `src/features/Pipelines.tsx` 的“配方与执行器”页签新增局域网监听开关、端口配置与本机局域网地址复制条，执行器列表显示在线状态点，构建详情“来源与依赖”展示远端任务链接。
+- `npm run core:test -- --locked` 全部 **27 项 Rust 测试通过**（新增 `agent_tests.rs` 2 项端到端测试，分别覆盖 Agent API 认证/单槽租约/脱敏日志/产物上传校验/下载/禁用拒绝/租约过期回收，以及基于 mock HTTP 的 GitHub Actions 串行调度/步骤同步/远端产物登记/取消）。
+- `node scripts/with-rust.mjs cargo check --manifest-path src-tauri/Cargo.toml --all-targets --locked`、`npm run build`、`npm test`（2/2）、`npm run test:e2e`（5/5）及 `git diff --check` 全部通过；源码中无 `bota`、`floe`、`libmpv` 硬编码。
+- 说明：本阶段联调使用本机 mock HTTP 服务与回环 TCP 监听，尚未在真实局域网 Windows 打包机或真实 GitHub Actions 上实跑验证。
+
+## 通用构建矩阵 Phase 2（隔离 Checkout、Recipe 契约与 `uniaction-runner`） — 2026-12-25
+
+- 新增共享执行模块 `src-tauri/src/core/runner.rs`，实现本机 Recipe 配置校验（URL、私网/Tailscale 白名单、独立非嵌套 `work_root`/`archive_root`、仓库白名单、参数数组、占位符转义与安全产物 Glob）、`git clone --no-checkout` → `--detach <source_sha>` → 可选 LFS/递归子模块隔离检出、环境变量脱敏与敏感令牌剔除、`UNIACTION_BUILD_*` 标准变量注入、依赖 SHA-256 与 `adopted-dependencies.json` 回执校验、`manifest.json` / `build.log` 归档及不可覆盖的 attempt 目录。
+- 在 `src-tauri/src/core/secrets.rs` 提取可复用的 `redact_with` 函数，避免桌面核心与 Runner 重复维护脱敏正则。
+- 新增独立 Rust 二进制 `src-tauri/src/bin/uniaction-runner.rs`（已在 `src-tauri/Cargo.toml` 声明），支持 `--check` 配置自检、`--local-job` 离线单任务隔离执行、以及面向 Phase 3 Agent API 的心跳/租约/日志分批上报/断线 `pending` 续报与 `uploads` 续传循环。
+- 测试过程中修复了一个真实的短命子进程输出竞态：`run_argv` 改为在 `child.wait()` 后先等待 stdout/stderr 读任务完成再排空通道，确保最后一行日志不会丢失并被完整脱敏。
+- `node scripts/with-rust.mjs cargo check --manifest-path src-tauri/Cargo.toml --all-targets --locked` 通过（含桌面端、`uniaction-server` 与 `uniaction-runner`）。
+- `npm run core:test -- --locked` 全部 **25 项 Rust 测试通过**（新增 4 项 runner 测试，覆盖 URL/LAN IP/嵌套目录/Glob 安全、占位符转义、真实临时 Git 仓库隔离检出/脱敏/依赖回执校验/归档与进程树取消）。
+- 使用真实编译出的 `src-tauri/target/debug/uniaction-runner` 完成 `--check` 与 `--local-job` 冒烟验证，成功产出 `package`/`log`/`provenance` 3 类归档产物；`git diff --check` 通过，源码中无 `bota`、`floe`、`libmpv` 等项目硬编码。
+- 说明：局域网 Agent API 服务端、GitHub Actions 主动轮询与真实 `bota` 配方联调属于 Phase 3，本阶段尚未开启任何局域网端口。
+
+## 通用构建矩阵 Phase 1（数据模型、计划编排与 UI） — 2026-12-25
+
+- 新增增量迁移 `src-tauri/migrations/003_pipelines.sql`（`user_version` 2 → 3），建立 `build_profiles`、`build_runners`、`pipeline_runs`、`pipeline_jobs`、`pipeline_logs`、`pipeline_events` 六张独立表，不改变既有业务表与外键。
+- 新增 `src-tauri/src/core/pipelines.rs`，实现零项目硬编码的通用配方管理、执行器注册（数据库仅存 `tokenHash`，`snapshot` 与 `pipeline_snapshot` 均剔除 `tokenHash`/`leaseHash`/`requestHash`）、固定 40 位提交 SHA 解析（GitHub/GitLab）、幂等 `requestId` 与参数冲突校验、`builds/*` 命名空间不可变 tag 创建、`chain` 两阶段依赖门禁（`waiting_approval` → `approve`）及单节点重试（已采用依赖的上游禁止重试）。`server.rs` 已将 `register_build_runner`、`remove_build_runner` 限制为仅桌面端可调用。
+- 新增前端模型、服务契约与页面 `src/features/Pipelines.tsx`，在左侧导航新增“构建矩阵”入口（平台总览、构建记录、配方与执行器、新建构建计划与详情弹窗）。原有构建总览、产物中心、本地构建、发布目标、活动记录与设置页面未改变既有交互。
+- `node scripts/with-rust.mjs cargo check --manifest-path src-tauri/Cargo.toml --all-targets --locked` 通过（含桌面目标）。
+- `npm run core:test -- --locked` 全部 **21 项 Rust 测试通过**，包含新增的 v2→v3 迁移保数据测试、配方与 tag 命名空间校验、执行器令牌哈希与脱敏、以及基于本地 mock HTTP 的 `chain` 计划幂等/tag/门禁/重试/日志去重端到端测试（使用 `Secrets::memory()` 隔离系统钥匙串）。
+- `npm run build`（`tsc --noEmit` + Vite 构建）、`npm test`（2 项单元测试）与 `npm run test:e2e`（**5 项浏览器回归**，含新增的构建矩阵配置配方/注册执行器/生成计划/查看来源详情测试）全部通过，并检查了 `test-results/pipeline-matrix.png` 截图。远端 Git API 与浏览器测试均使用受控 fixture，不代表真实 provider 联调或实际打包执行（隔离执行器与 `uniaction-runner` 属于 Phase 2）。
+- 已审查变更范围并执行 `git diff --check`，源码中无 `bota`、`floe`、`libmpv` 等项目硬编码。
+
 ## 输入框闪烁光标圆角裁剪修复 — 2026-12-25
 
 - 复查此前原生窗口截图 `caret-before-active.png` 后确认，问题出在输入框聚焦时闪烁的插入光标（caret）左侧被裁成弧形，而非鼠标指针。根因是 `src/styles.css` 与 `src/workspace.css` 对 `input` 统一设置了 `border-radius: 7px`，而 `.global-search input` 与 `.filter-search input` 重置了 `border: 0; padding: 0` 却未重置 `border-radius`，导致 macOS WKWebView 中光标位于起始位置时左侧被 `7px` 圆角裁剪。

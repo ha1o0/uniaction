@@ -8,6 +8,10 @@
 - [x] Phase 2：本地构建、产物归集、Release、通知（核心与 UI 构建通过）
 - [x] Phase 3：发布目标、SSH、自定义脚本、历史对比、新平台（本机与受控接口验证通过，SSH 真机待配置）
 - [x] Phase 4：受控 MCP、Web 运行时、回归验证（Windows 本机与受控接口通过，NSIS 安装包已生成）
+- [x] 通用构建矩阵 Phase 1：SQLite 003 迁移、配方与执行器注册、固定 SHA 计划/幂等/`builds/*` tag/`chain` 门禁/单节点重试核心与 UI（21 项 Rust、2 项单元、5 项浏览器回归通过）
+- [x] 通用构建矩阵 Phase 2：隔离 Checkout + Recipe 契约 + Rust `uniaction-runner` 二进制（25 项 Rust 测试及二进制 `--check` / `--local-job` 冒烟通过）
+- [x] 通用构建矩阵 Phase 3：局域网 Agent API（默认关闭、私网白名单）与 GitHub Actions 主动轮询（27 项 Rust、2 项单元、5 项浏览器回归通过）
+- [x] 通用构建矩阵 Phase 4：串联门禁通知、产物库与发布目标闭环 + `docs/RECIPES.md`（27 项 Rust、2 项单元、6 项浏览器回归通过；真实多端工具链/局域网 Windows/远端发布目标待联调）
 
 2026-12-23 收尾确认：正式桌面 EXE 已启动并响应，Kettu 浏览器已打开连接 Rust 核心的 Web 页面；12 项 Rust、2 项单元、3 项浏览器检查及独立服务检查均通过。真实账号、SSH、系统通知展示、安装器实际安装和其他操作系统仍需对应环境联调。
 

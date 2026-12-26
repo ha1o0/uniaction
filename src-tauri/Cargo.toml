@@ -19,6 +19,10 @@ required-features = ["desktop"]
 name = "uniaction-server"
 path = "src/bin/uniaction-server.rs"
 
+[[bin]]
+name = "uniaction-runner"
+path = "src/bin/uniaction-runner.rs"
+
 [features]
 default = ["desktop"]
 desktop = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-dialog", "dep:tauri-plugin-opener", "dep:tauri-plugin-window-state", "dep:tauri-plugin-notification", "dep:tauri-plugin-autostart"]

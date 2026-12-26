@@ -24,5 +24,16 @@ export function createWorkspaceService(runtime: RuntimeAdapter): WorkspaceServic
     savePreferences: preferences => invoke('save_preferences', { preferences }),
     resolveApproval: (id, approve) => invoke('resolve_approval', { id, approve }),
     connectionConfig: kind => invoke('connection_config', { kind }),
+    saveBuildProfile: profile => invoke('save_build_profile', { profile }),
+    removeBuildProfile: id => invoke('remove_build_profile', { id }),
+    registerBuildRunner: runner => invoke('register_build_runner', { runner }),
+    updateBuildRunner: (id, disabled) => invoke('update_build_runner', { id, disabled }),
+    removeBuildRunner: id => invoke('remove_build_runner', { id }),
+    createPipelinePlan: plan => invoke('create_pipeline_plan', { plan }),
+    pipelineDetail: id => invoke('pipeline_detail', { id }),
+    pipelineAction: (id, action) => invoke('pipeline_action', { id, action }),
+    retryPipelineJob: (runId, jobId) => invoke('retry_pipeline_job', { runId, jobId }),
+    pipelineLogs: (jobId, attempt = 1, after = 0, limit = 1000) => invoke('pipeline_logs', { jobId, attempt, after, limit }),
+    agentServerStatus: () => invoke('agent_server_status'),
   };
 }
