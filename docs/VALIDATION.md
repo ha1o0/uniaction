@@ -1,5 +1,24 @@
 # 验证记录
 
+## 上游 API 限流、ETag 与配额保护加固 — 2026-12-26
+
+- **全局请求节流与退避（`src-tauri/src/core/mod.rs`、`src-tauri/src/core/providers.rs`）**：
+  - 同账号请求串行锁基础上新增最小请求间隔：`GET`/`HEAD` 至少 **250ms**，写操作（`POST`/`PUT`/`PATCH`/`DELETE`）至少 **1000ms**（符合 GitHub 防二次限流建议）。
+  - 扩展响应头解析：除 `Retry-After`、`X-RateLimit-Remaining`/`Reset` 外，补充解析 GitLab `RateLimit-ResetTime`（RFC 2822 / RFC 3339）和 `X-RateLimit-Limit`。
+  - 新增配额余量软保护：当 `remaining < max(50, limit / 10)` 时记录 `low:{bucket}`，暂停自动后台轮询并保留余量给用户手动操作；`remaining == 0` 仍硬停所有请求直至 reset。
+  - 无 `Retry-After` 的 `429` / `403` 二次限流改为指数退避（`60s → 120s → 240s → 480s → 900s`），成功 `2xx`/`3xx` 响应清零退避计数。
+  - 冷却状态持久化至 `<app_data_dir>/rate_limits.json`，重启后继续生效；更新凭据或删除账号时清理对应冷却、退避与 ETag 缓存。
+- **减少无效请求与封禁风险（`src-tauri/src/core/providers.rs`、`src-tauri/src/core/pipelines.rs`）**：
+  - 新增 `api_get_json_cached`（`If-None-Match` / `ETag` → `304 Not Modified`，上限 2000 条），接入 `list_runs`、`find_github_workflow_run`、`sync_github_job_progress`，避免未变更轮询消耗 GitHub 主配额。
+  - `refresh()` 区分后台与手动调用：后台跳过冷却及低配额账号；仅在账号无启用项目、状态异常或距上次检查 ≥ 10 分钟时才单独请求 `GET /user`；遇限流错误立即跳出该账号项目循环；遇 `401`/`403` 鉴权错误立即更新账号状态并停止后续项目请求。
+  - `jenkins_post` 与 `publish_release` 附件上传补齐写操作 1s 间隔与限流响应头记录。
+  - `reconcile_pipelines` 跳过冷却/低配额账号；派发 GitHub Actions 遇到限流错误保持 `queued` 等待冷却后重试，不再误判为永久 `failed`。
+- **验证**：
+  - 新增 `core::tests::rate_limit_protections_etag_backoff_low_quota_and_persistence` 测试，覆盖免冗余 `GET /user`、`If-None-Match` / `304`、低配额暂停后台而放行手动、二次限流指数退避（`60s → 120s`）、GitLab `RateLimit-ResetTime` 持久化重启生效及限流即刻中断循环。
+  - `npm run core:check` 与 `npm run core:test -- --locked`（**28/28**）全部通过。
+  - 关联 CI：`51916586458` 中 `desktop (ubuntu-24.04)` 与 `desktop (windows-latest)` 均已通过（`macos-latest` 运行中）。
+- **轮询默认频率调整**：将 `pollIntervalSeconds` 默认值由 `30s` 调整为 `60s`、最小值由 `15s` 调整为 `30s`（`src-tauri/src/core/models.rs`、`src-tauri/src/core/mod.rs`、`src/App.tsx`、`src/features/Settings.tsx`、`tests/workspace.spec.ts`）；历史已保存 `15s` 的配置在后台轮询与设置下拉中自动兼容显示/钳制为 `30s`。
+
 ## Windows CI 修复：跨平台产物 Glob 绝对路径校验 — 2026-12-26
 
 - GitHub Actions run `51915416808`：`desktop (ubuntu-24.04)` 与 `desktop (macos-latest)` 通过，`desktop (windows-latest)` 在 `core::runner_tests::runner_url_and_config_validation` 失败（`validate_artifact_pattern("/tmp/abs.zip")`）。

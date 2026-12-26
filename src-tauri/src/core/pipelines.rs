@@ -696,8 +696,7 @@ impl Core {
             .unwrap_or_else(|| text(snap, "repository"));
         if let Some(eid) = job["externalId"].as_str().filter(|s| !s.is_empty()) {
             let path = format!("repos/{}/actions/runs/{}", repo_path(wf_repo), segment(eid));
-            let resp = self.api(account, Method::GET, &path, None).await?;
-            let run: Value = resp.json().await.map_err(|_| "GitHub Run 响应无效")?;
+            let Some(run) = self.api_get_json_cached(account, &path).await? else { return Ok(None); };
             return Ok(Some(run));
         }
         let workflow = required(snap, "workflow")?;
@@ -706,8 +705,7 @@ impl Core {
             repo_path(wf_repo),
             segment(workflow)
         );
-        let resp = self.api(account, Method::GET, &path, None).await?;
-        let list: Value = resp.json().await.map_err(|_| "GitHub Runs 列表响应无效")?;
+        let Some(list) = self.api_get_json_cached(account, &path).await? else { return Ok(None); };
         let marker = format!("{}:{}", text(job, "id"), job["attempt"].as_i64().unwrap_or(1));
         let found = list["workflow_runs"]
             .as_array()
@@ -731,20 +729,18 @@ impl Core {
         if let Some(u) = ext_run["html_url"].as_str() {
             out.push_str(&format!(" {u}"));
         }
-        if let Ok(resp) = self.api(account, Method::GET, &path, None).await {
-            if let Ok(data) = resp.json::<Value>().await {
-                for j in data["jobs"].as_array().unwrap_or(&Vec::new()) {
-                    let conc = text(j, "conclusion");
-                    let suffix = if conc.is_empty() { String::new() } else { format!("/{conc}") };
-                    out.push_str(&format!("\n  job: {} ({}{suffix})", text(j, "name"), text(j, "status")));
-                    for step in j["steps"].as_array().unwrap_or(&Vec::new()) {
-                        if text(step, "status") == "queued" {
-                            continue;
-                        }
-                        let sc = text(step, "conclusion");
-                        let ss = if sc.is_empty() { String::new() } else { format!("/{sc}") };
-                        out.push_str(&format!("\n    - [{}{ss}] {}", text(step, "status"), text(step, "name")));
+        if let Ok(Some(data)) = self.api_get_json_cached(account, &path).await {
+            for j in data["jobs"].as_array().unwrap_or(&Vec::new()) {
+                let conc = text(j, "conclusion");
+                let suffix = if conc.is_empty() { String::new() } else { format!("/{conc}") };
+                out.push_str(&format!("\n  job: {} ({}{suffix})", text(j, "name"), text(j, "status")));
+                for step in j["steps"].as_array().unwrap_or(&Vec::new()) {
+                    if text(step, "status") == "queued" {
+                        continue;
                     }
+                    let sc = text(step, "conclusion");
+                    let ss = if sc.is_empty() { String::new() } else { format!("/{sc}") };
+                    out.push_str(&format!("\n    - [{}{ss}] {}", text(step, "status"), text(step, "name")));
                 }
             }
         }
@@ -882,6 +878,9 @@ impl Core {
                 if !deps_ready {
                     continue;
                 }
+                if self.is_background_throttled(text(&snap, "accountId")).is_some() {
+                    continue;
+                }
                 active_labels.insert(label);
                 job["status"] = json!("dispatching");
                 job["startedAt"] = json!(now());
@@ -889,8 +888,10 @@ impl Core {
                 let run = self.db.need("pipeline_runs", text(&job, "runId"))?;
                 if let Err(err) = self.dispatch_github_job(&job, &run).await {
                     job["error"] = json!(err);
-                    // Only definitive HTTP 4xx rejections fail immediately; ambiguous transport errors stay dispatching.
-                    if err.starts_with("40") || err.starts_with("422") || err.contains("401") || err.contains("403") || err.contains("404") || err.contains("422") {
+                    if super::providers::is_rate_limit_error(&err) {
+                        job["status"] = json!("queued");
+                        active_labels.remove(&text(&snap, "runnerLabel").to_string());
+                    } else if err.starts_with("40") || err.starts_with("422") || err.contains("401") || err.contains("403") || err.contains("404") || err.contains("422") {
                         job["status"] = json!("failed");
                         job["finishedAt"] = json!(now());
                     }
@@ -900,6 +901,9 @@ impl Core {
             }
 
             if matches!(status.as_str(), "dispatching" | "dispatch_unknown" | "running" | "canceling") {
+                if self.is_background_throttled(text(&snap, "accountId")).is_some() {
+                    continue;
+                }
                 let Ok(account) = self.db.need("accounts", text(&snap, "accountId")) else { continue; };
                 match self.find_github_workflow_run(&account, &job).await {
                     Ok(Some(ext_run)) => {

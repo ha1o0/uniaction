@@ -45,15 +45,26 @@ pub struct Core {
     pub project_loading: tokio::sync::Mutex<()>,
     pub api_locks: Mutex<HashMap<String,Arc<tokio::sync::Mutex<()>>>>,
     pub api_cooldowns: Mutex<HashMap<String,i64>>,
+    pub api_backoff: Mutex<HashMap<String,u32>>,
+    pub api_last_request: Mutex<HashMap<String,tokio::time::Instant>>,
+    pub api_etags: Mutex<HashMap<String,String>>,
     pub event_sender: tokio::sync::broadcast::Sender<Value>,
 }
 impl Core {
     pub fn open(root: PathBuf) -> Result<Arc<Self>> {
         std::fs::create_dir_all(root.join("artifacts")).map_err(|e| e.to_string())?;
         let db = db::Db::open(&root.join("uniaction.sqlite3"))?;
+        let persisted_cooldowns: HashMap<String,i64> = std::fs::read_to_string(root.join("rate_limits.json")).ok().and_then(|s|serde_json::from_str(&s).ok()).unwrap_or_default();
+        let now_ts = chrono::Utc::now().timestamp();
+        let active_cooldowns = persisted_cooldowns.into_iter().filter(|(_,v)|*v>now_ts).collect();
         let core=Arc::new(Self {
             db, root, secrets: secrets::Secrets::new(),
-            project_loading: tokio::sync::Mutex::new(()), api_locks: Mutex::new(HashMap::new()), api_cooldowns: Mutex::new(HashMap::new()),
+            project_loading: tokio::sync::Mutex::new(()),
+            api_locks: Mutex::new(HashMap::new()),
+            api_cooldowns: Mutex::new(active_cooldowns),
+            api_backoff: Mutex::new(HashMap::new()),
+            api_last_request: Mutex::new(HashMap::new()),
+            api_etags: Mutex::new(HashMap::new()),
             client: reqwest::Client::builder().user_agent("Uniaction/0.1.0").redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(120)).build().map_err(|e|e.to_string())?,
             processes: Mutex::new(HashMap::new()), refreshing: tokio::sync::Mutex::new(()),
             cancelled:Mutex::new(std::collections::HashSet::new()),local_start:tokio::sync::Mutex::new(()),
@@ -88,9 +99,9 @@ impl Core {
         tokio::spawn(async move{loop {
             if let Err(e)=core.sync_server().await{let _=core.event("system","error","本机服务启动失败",&e,None);}
             if let Err(e)=core.sync_agent_server().await{let _=core.event("system","error","执行器监听启动失败",&e,None);}
-            if !core.db.all("accounts").unwrap_or_default().is_empty(){let _=core.refresh().await;}
+            if !core.db.all("accounts").unwrap_or_default().is_empty(){let _=core.refresh_inner(true).await;}
             let _=core.reconcile_pipelines().await;
-            let interval=core.db.need("preferences","default").ok().and_then(|v|v["pollIntervalSeconds"].as_u64()).unwrap_or(30).clamp(15,3600);
+            let interval=core.db.need("preferences","default").ok().and_then(|v|v["pollIntervalSeconds"].as_u64()).unwrap_or(60).clamp(30,3600);
             tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
         }});
     }
@@ -102,7 +113,7 @@ impl Core {
             "snapshot"=>self.snapshot(),
             "refresh"=>self.refresh().await,
             "save_account"=>self.save_account(&a["input"]).await,
-            "remove_account"=>{let _guard=self.project_loading.lock().await;let account=self.db.need("accounts",required(&a,"id")?)?;self.secrets.remove(text(&account,"secretRef"))?;self.db.delete("accounts",text(&account,"id"))?;Ok(Value::Null)},
+            "remove_account"=>{let _guard=self.project_loading.lock().await;let account=self.db.need("accounts",required(&a,"id")?)?;self.secrets.remove(text(&account,"secretRef"))?;self.clear_account_rate_state(text(&account,"id"));self.db.delete("accounts",text(&account,"id"))?;Ok(Value::Null)},
             "check_account"=>self.check_account(required(&a,"accountId")?).await,
             "discover_projects"=>self.discover_projects(required(&a,"accountId")?).await,
             "project_page"=>self.project_page(&a).await,
@@ -142,7 +153,7 @@ impl Core {
             "save_preferences"=>{
                 let mut p=a["preferences"].clone();p["id"]=json!("default");
                 check(["light","dark","catppuccin","tokyo","nord","gruvbox"].contains(&text(&p,"theme")),"无效主题")?;
-                check((15..=3600).contains(&p["pollIntervalSeconds"].as_i64().unwrap_or(0)),"轮询间隔须为 15–3600 秒")?;
+                check((30..=3600).contains(&p["pollIntervalSeconds"].as_i64().unwrap_or(0)),"轮询间隔须为 30–3600 秒")?;
                 if let Some(port)=p.get("agentLanPort").and_then(Value::as_i64){check((1024..=65535).contains(&port),"执行器监听端口须为 1024–65535")?;}
                 let previous=self.db.need("preferences","default")?;
                 self.db.put("preferences",&p)?;

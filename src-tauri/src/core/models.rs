@@ -11,7 +11,7 @@ pub fn required<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
 }
 pub fn check(ok: bool, message: &str) -> Result<()> { if ok { Ok(()) } else { Err(message.into()) } }
 pub fn preferences() -> Value {
-    json!({"id":"default","theme":"light","pollIntervalSeconds":30,"closeToTray":true,"autostart":false,"mcpEnabled":false,"mcpAllowWrites":false,"webEnabled":false,"agentLanEnabled":false,"agentLanPort":19422})
+    json!({"id":"default","theme":"light","pollIntervalSeconds":60,"closeToTray":true,"autostart":false,"mcpEnabled":false,"mcpAllowWrites":false,"webEnabled":false,"agentLanEnabled":false,"agentLanPort":19422})
 }
 pub fn status(raw: &str) -> &'static str {
     match raw.to_ascii_lowercase().as_str() {

@@ -270,3 +270,103 @@ async fn mcp_approval_rejects_configuration_changes_and_expiry_without_execution
     prefs["mcpAllowWrites"]=json!(false);core.db.put("preferences",&prefs).unwrap();assert!(core.resolve_approval(text(&response,"approvalId"),true).await.is_err());assert!(!marker.exists());
     prefs["mcpEnabled"]=json!(false);core.db.put("preferences",&prefs).unwrap();core.sync_server().await.unwrap();
 }
+
+#[tokio::test]
+async fn rate_limit_protections_etag_backoff_low_quota_and_persistence() {
+    use axum::{extract::{Request, State}, http::StatusCode, response::{IntoResponse, Response}, routing::any, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Clone, Default)]
+    struct Mock {
+        calls: Arc<Mutex<Vec<(String, Option<String>)>>>,
+        mode: Arc<Mutex<String>>,
+        runs_etag: Arc<AtomicUsize>,
+    }
+    async fn handler(State(s): State<Mock>, req: Request) -> Response {
+        let path = req.uri().path().to_string();
+        let inm = req.headers().get("if-none-match").and_then(|v| v.to_str().ok()).map(str::to_string);
+        s.calls.lock().unwrap().push((path.clone(), inm.clone()));
+        let mode = s.mode.lock().unwrap().clone();
+        if mode == "secondary" {
+            return (StatusCode::FORBIDDEN, axum::Json(json!({"message":"Secondary rate limit"}))).into_response();
+        }
+        if mode == "gitlab_resettime" {
+            let reset = (chrono::Utc::now() + chrono::Duration::seconds(180)).to_rfc2822();
+            return (StatusCode::TOO_MANY_REQUESTS, [("ratelimit-resettime", reset)], axum::Json(json!({"message":"Too Many Requests"}))).into_response();
+        }
+        let etag = format!("\"runs-{}\"", s.runs_etag.load(Ordering::SeqCst));
+        if path.ends_with("/actions/runs") && inm.as_deref() == Some(&etag) {
+            return StatusCode::NOT_MODIFIED.into_response();
+        }
+        let mut resp = if path.ends_with("/user") {
+            axum::Json(json!({"id":1,"login":"u"})).into_response()
+        } else {
+            axum::Json(json!({"workflow_runs":[{"id":1,"display_title":"CI","head_branch":"main","head_sha":"abc","status":"completed","conclusion":"success","created_at":"2026-12-26T00:00:00Z","updated_at":"2026-12-26T00:01:00Z"}]})).into_response()
+        };
+        if path.ends_with("/actions/runs") {
+            resp.headers_mut().insert("etag", etag.parse().unwrap());
+            if mode == "low_quota" {
+                resp.headers_mut().insert("x-ratelimit-limit", "5000".parse().unwrap());
+                resp.headers_mut().insert("x-ratelimit-remaining", "20".parse().unwrap());
+                resp.headers_mut().insert("x-ratelimit-reset", (chrono::Utc::now().timestamp() + 300).to_string().parse().unwrap());
+            }
+        }
+        resp
+    }
+    let mock = Mock::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router_mock = mock.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, Router::new().fallback(any(handler)).with_state(router_mock)).await.unwrap(); });
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = Core::open(dir.path().to_path_buf()).unwrap();
+    Arc::get_mut(&mut core).unwrap().secrets = secrets::Secrets::memory();
+    core.secrets.set("s", "fixture-tok").unwrap();
+    core.db.put("accounts", &json!({"id":"a","provider":"github","name":"GH","baseUrl":format!("{base}/api/v3"),"username":"u","authType":"pat","secretRef":"s","status":"healthy","lastCheckedAt":now()})).unwrap();
+    core.db.put("projects", &json!({"id":"a:1","accountId":"a","externalId":"1","fullName":"u/r1","defaultBranch":"main","enabled":true})).unwrap();
+    core.db.put("projects", &json!({"id":"a:2","accountId":"a","externalId":"2","fullName":"u/r2","defaultBranch":"main","enabled":true})).unwrap();
+
+    // 1. Healthy recently-checked account skips redundant GET /user and caches ETag for list_runs.
+    let r1 = core.refresh_inner(true).await.unwrap();
+    assert_eq!(r1["runs"], 2);
+    assert!(mock.calls.lock().unwrap().iter().all(|(p, _)| !p.ends_with("/user")), "healthy recent account must skip redundant GET /user");
+
+    // 2. Second refresh sends If-None-Match and receives 304 without dropping DB rows.
+    let r2 = core.refresh_inner(true).await.unwrap();
+    assert_eq!(r2["runs"], 0);
+    assert_eq!(core.db.all("build_runs").unwrap().len(), 2);
+    assert!(mock.calls.lock().unwrap().iter().any(|(p, inm)| p.contains("u/r1/actions/runs") && inm.as_deref() == Some("\"runs-0\"")));
+
+    // 3. Low quota pauses background refresh but allows explicit manual refresh.
+    mock.runs_etag.store(1, Ordering::SeqCst);
+    *mock.mode.lock().unwrap() = "low_quota".into();
+    let _ = core.refresh_inner(true).await.unwrap();
+    assert!(core.is_background_throttled("a").is_some());
+    let before = mock.calls.lock().unwrap().len();
+    let _ = core.refresh_inner(true).await.unwrap();
+    assert_eq!(mock.calls.lock().unwrap().len(), before, "background refresh must pause under low quota");
+    let _ = core.refresh_inner(false).await.unwrap();
+    assert!(mock.calls.lock().unwrap().len() > before, "manual refresh remains available under soft low-quota reserve");
+
+    // 4. Exponential backoff on repeated secondary 403 rate limits.
+    core.clear_account_rate_state("a");
+    *mock.mode.lock().unwrap() = "secondary".into();
+    let e1 = core.list_runs("a:1").await.unwrap_err();
+    assert!(e1.contains("60"), "first secondary backoff should be 60s, got {e1}");
+    core.api_cooldowns.lock().unwrap().clear();
+    let e2 = core.list_runs("a:1").await.unwrap_err();
+    assert!(e2.contains("120"), "second secondary backoff should double to 120s, got {e2}");
+
+    // 5. GitLab RateLimit-ResetTime persists across restart & refresh breaks immediately on rate limit.
+    core.clear_account_rate_state("a");
+    *mock.mode.lock().unwrap() = "gitlab_resettime".into();
+    let before = mock.calls.lock().unwrap().len();
+    let r = core.refresh().await.unwrap();
+    assert_eq!(r["errors"].as_array().unwrap().len(), 1, "refresh must break immediately after rate limit error");
+    assert_eq!(mock.calls.lock().unwrap().len(), before + 1);
+    drop(core);
+    let reopened = Core::open(dir.path().to_path_buf()).unwrap();
+    assert!(reopened.is_background_throttled("a").is_some(), "persisted cooldown must survive restart");
+
+    server.abort();
+}

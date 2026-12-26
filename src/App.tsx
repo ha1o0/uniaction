@@ -14,7 +14,7 @@ import { Local } from './features/Local';
 import { Targets } from './features/Targets';
 import { setSessionToken } from './core/runtime/http';
 const service = createWorkspaceService(runtime);
-const initial: Snapshot = { accounts: [], projects: [], runs: [], artifacts: [], localTasks: [], targets: [], notificationRules: [], events: [], approvals: [], preferences: { theme: 'light', pollIntervalSeconds: 30, closeToTray: true, autostart: false, mcpEnabled: false, mcpAllowWrites: false, webEnabled: false } };
+const initial: Snapshot = { accounts: [], projects: [], runs: [], artifacts: [], localTasks: [], targets: [], notificationRules: [], events: [], approvals: [], preferences: { theme: 'light', pollIntervalSeconds: 60, closeToTray: true, autostart: false, mcpEnabled: false, mcpAllowWrites: false, webEnabled: false } };
 const navigation = [{ id: 'builds', label: '构建总览', en: 'Builds', icon: Workflow }, { id: 'pipelines', label: '构建矩阵', en: 'Pipelines', icon: Layers }, { id: 'artifacts', label: '产物中心', en: 'Artifacts', icon: Box }, { id: 'local', label: '本地构建', en: 'Local', icon: Terminal }, { id: 'targets', label: '发布目标', en: 'Targets', icon: Radio }, { id: 'activity', label: '活动记录', en: 'Activity', icon: Bell }];
 export default function App() {
   const [data, setData] = useState(initial), [page, setPage] = useState('builds'), [error, setError] = useState(''), [busy, setBusy] = useState(false);

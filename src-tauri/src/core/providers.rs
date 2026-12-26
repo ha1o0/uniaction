@@ -6,6 +6,25 @@ use base64::Engine;
 
 fn segment(value:&str)->String { url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>().replace('+',"%20") }
 fn repo_path(project:&Value)->String { text(project,"fullName").split('/').map(segment).collect::<Vec<_>>().join("/") }
+pub(crate) fn is_rate_limit_error(err:&str)->bool { err.starts_with("429") || err.contains("已限流") }
+fn parse_retry_after(headers:&reqwest::header::HeaderMap,now:i64)->Option<i64> {
+    let raw=headers.get("retry-after").and_then(|v|v.to_str().ok())?;
+    raw.trim().parse::<i64>().ok().map(|n|now.saturating_add(n.max(1)))
+        .or_else(||chrono::DateTime::parse_from_rfc2822(raw).ok().map(|d|d.timestamp()))
+}
+fn parse_reset_time(headers:&reqwest::header::HeaderMap)->Option<i64> {
+    if let Some(ts)=headers.get("x-ratelimit-reset").or_else(||headers.get("ratelimit-reset")).and_then(|v|v.to_str().ok()).and_then(|v|v.trim().parse::<i64>().ok()) {
+        return Some(ts);
+    }
+    let raw=headers.get("ratelimit-resettime").and_then(|v|v.to_str().ok())?;
+    chrono::DateTime::parse_from_rfc2822(raw).or_else(|_|chrono::DateTime::parse_from_rfc3339(raw)).ok().map(|d|d.timestamp())
+}
+fn is_mutative(method:&Method)->bool { matches!(*method, Method::POST | Method::PUT | Method::PATCH | Method::DELETE) }
+const GET_MIN_SPACING_MS: u64 = 250;
+const WRITE_MIN_SPACING_MS: u64 = 1000;
+const ACCOUNT_RECHECK_SECS: i64 = 600;
+const MAX_BACKOFF_SECS: i64 = 900;
+const MAX_ETAG_ENTRIES: usize = 2000;
 pub fn base_url(provider:&str,raw:&str)->Result<String> {
     let mut url=url::Url::parse(raw.trim().trim_end_matches('/')).map_err(|_|"实例地址格式错误".to_string())?;
     check(["https","http"].contains(&url.scheme()) && url.host_str().is_some(),"实例地址必须使用 HTTP(S)")?;
@@ -24,6 +43,79 @@ impl Core {
     pub async fn api(&self,account:&Value,method:Method,path:&str,body:Option<Value>)->Result<Response> {
         self.api_with_etag(account,method,path,body,None).await
     }
+    fn persist_cooldowns(&self) {
+        let now=chrono::Utc::now().timestamp();
+        let active: std::collections::HashMap<String,i64> = self.api_cooldowns.lock().map(|mut m|{
+            m.retain(|_,v|*v>now);
+            m.clone()
+        }).unwrap_or_default();
+        if let Ok(json)=serde_json::to_string(&active) {
+            let _=std::fs::write(self.root.join("rate_limits.json"),json);
+        }
+    }
+    fn set_cooldown(&self,key:String,until:i64) {
+        if let Ok(mut map)=self.api_cooldowns.lock() {
+            let entry=map.entry(key).or_insert(0);
+            if until>*entry { *entry=until; }
+        }
+        self.persist_cooldowns();
+    }
+    pub(crate) fn clear_account_rate_state(&self,account_id:&str) {
+        let prefix=format!("{account_id}:");
+        let low_prefix=format!("low:{account_id}:");
+        if let Ok(mut map)=self.api_cooldowns.lock() {
+            map.retain(|k,_|k!=account_id && !k.starts_with(&prefix) && !k.starts_with(&low_prefix));
+        }
+        if let Ok(mut b)=self.api_backoff.lock() { b.remove(account_id); }
+        if let Ok(mut e)=self.api_etags.lock() { e.retain(|k,_|!k.starts_with(&prefix)); }
+        self.persist_cooldowns();
+    }
+    pub(crate) fn is_background_throttled(&self,account_id:&str)->Option<i64> {
+        let now=chrono::Utc::now().timestamp();
+        let map=self.api_cooldowns.lock().ok()?;
+        let until=[account_id.to_string(),format!("{account_id}:core"),format!("low:{account_id}:core")].into_iter()
+            .filter_map(|k|map.get(&k).copied())
+            .max()
+            .unwrap_or(0);
+        (until>now).then_some(until-now)
+    }
+    async fn pace_account(&self,account_id:&str,mutative:bool) {
+        let min_gap=std::time::Duration::from_millis(if mutative{WRITE_MIN_SPACING_MS}else{GET_MIN_SPACING_MS});
+        let wait=self.api_last_request.lock().ok().and_then(|map|map.get(account_id).map(|prev|min_gap.saturating_sub(prev.elapsed())));
+        if let Some(d)=wait { if !d.is_zero() { tokio::time::sleep(d).await; } }
+        if let Ok(mut map)=self.api_last_request.lock() { map.insert(account_id.into(),tokio::time::Instant::now()); }
+    }
+    fn next_backoff(&self,account_id:&str)->i64 {
+        let mut map=match self.api_backoff.lock() {Ok(m)=>m,Err(_)=>return 60};
+        let strikes=map.entry(account_id.into()).or_insert(0);
+        let secs=(60i64.saturating_mul(1i64<<(*strikes).min(4))).min(MAX_BACKOFF_SECS);
+        *strikes=strikes.saturating_add(1);
+        secs
+    }
+    fn record_rate_headers(&self,account_id:&str,bucket:&str,headers:&reqwest::header::HeaderMap,status:u16)->Option<i64> {
+        let now=chrono::Utc::now().timestamp();
+        let remaining=headers.get("x-ratelimit-remaining").or_else(||headers.get("ratelimit-remaining")).and_then(|v|v.to_str().ok()).and_then(|v|v.trim().parse::<u64>().ok());
+        let limit=headers.get("x-ratelimit-limit").or_else(||headers.get("ratelimit-limit")).and_then(|v|v.to_str().ok()).and_then(|v|v.trim().parse::<u64>().ok());
+        let reset=parse_reset_time(headers);
+        let retry=parse_retry_after(headers,now);
+        if remaining==Some(0) {
+            self.set_cooldown(bucket.to_string(),reset.unwrap_or(now+60).max(now+1));
+        } else if let (Some(rem),Some(lim))=(remaining,limit) {
+            let reserve=50u64.max(lim/10);
+            if lim>=100 && rem<reserve {
+                self.set_cooldown(format!("low:{bucket}"),reset.unwrap_or(now+60).max(now+1));
+            }
+        }
+        if status==429 || (status==403 && (retry.is_some() || remaining==Some(0))) {
+            let until=retry.into_iter().chain(reset.filter(|_|remaining==Some(0))).max().unwrap_or_else(||now+self.next_backoff(account_id)).max(now+1);
+            self.set_cooldown(if retry.is_some() || remaining!=Some(0){account_id.to_string()}else{bucket.to_string()},until);
+            return Some(until-now);
+        }
+        if (200..400).contains(&status) {
+            if let Ok(mut b)=self.api_backoff.lock() { b.remove(account_id); }
+        }
+        None
+    }
     pub(crate) async fn api_with_etag(&self,account:&Value,method:Method,path:&str,body:Option<Value>,etag:Option<&str>)->Result<Response> {
         let account_id=required(account,"id")?;
         let lock={let mut locks=self.api_locks.lock().map_err(|e|e.to_string())?;locks.entry(account_id.into()).or_insert_with(||Arc::new(tokio::sync::Mutex::new(()))).clone()};
@@ -32,6 +124,7 @@ impl Core {
         let now=chrono::Utc::now().timestamp();
         let until={let cooldowns=self.api_cooldowns.lock().map_err(|e|e.to_string())?;cooldowns.get(&bucket).copied().unwrap_or(0).max(cooldowns.get(account_id).copied().unwrap_or(0))};
         check(until<=now,&format!("429：API 请求已限流，请在 {} 秒后手动重试",(until-now).max(1)))?;
+        self.pace_account(account_id,is_mutative(&method)).await;
         let url=self.provider_url(account,path);
         let token=self.secrets.get(required(account,"secretRef")?)?;
         let mut request=self.client.request(method.clone(),url).header("Accept","application/json");
@@ -43,29 +136,37 @@ impl Core {
         if let Some(etag)=etag {request=request.header("If-None-Match",etag);}
         if let Some(body)=body {request=request.json(&body);}
         let response=request.send().await.map_err(|e|format!("无法连接实例：{}",if e.is_timeout(){"请求超时"}else{"网络或证书错误"}))?;
-        let now=chrono::Utc::now().timestamp();
         let code=response.status().as_u16();
-        let headers=response.headers();
-        let exhausted=headers.get("x-ratelimit-remaining").or_else(||headers.get("ratelimit-remaining")).and_then(|v|v.to_str().ok())==Some("0");
-        let reset=headers.get("x-ratelimit-reset").or_else(||headers.get("ratelimit-reset")).and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<i64>().ok());
-        let retry=headers.get("retry-after").and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<i64>().ok().map(|n|now.saturating_add(n.max(1))).or_else(||chrono::DateTime::parse_from_rfc2822(v).ok().map(|d|d.timestamp())));
-        if exhausted {self.api_cooldowns.lock().map_err(|e|e.to_string())?.insert(bucket.clone(),reset.unwrap_or(now+60).max(now+1));}
-        if code==429 || code==403 && (retry.is_some() || exhausted) {
-            let until=retry.into_iter().chain(reset.filter(|_|exhausted)).max().unwrap_or(now+60).max(now+1);
-            self.api_cooldowns.lock().map_err(|e|e.to_string())?.insert(if retry.is_some() || !exhausted{account_id.into()}else{bucket},until);
-            return Err(format!("{code}：API 请求已限流，请在 {} 秒后手动重试",until-now));
+        if let Some(wait)=self.record_rate_headers(account_id,&bucket,response.headers(),code) {
+            return Err(format!("{code}：API 请求已限流，请在 {wait} 秒后手动重试"));
         }
         if response.status().is_success() || response.status().is_redirection() {return Ok(response);}
         if code==403 {
             let body=response.text().await.unwrap_or_default().to_lowercase();
             if body.contains("rate limit") || body.contains("abuse detection") {
-                self.api_cooldowns.lock().map_err(|e|e.to_string())?.insert(account_id.into(),now+60);
-                return Err("403：API 请求已限流，请至少等待 60 秒后手动重试".into());
+                let wait=self.next_backoff(account_id);
+                self.set_cooldown(account_id.into(),chrono::Utc::now().timestamp()+wait);
+                return Err(format!("403：API 请求已限流，请至少等待 {wait} 秒后手动重试"));
             }
         }
         Err(match code {
             401=>"401：凭据失效或用户名错误".into(),403=>"403：权限不足或 API 频率限制，请检查令牌授权".into(),404=>"404：资源不存在或无访问权限".into(),429=>"429：请求过于频繁，请稍后重试".into(),code=>format!("上游 API 返回 {code}"),
         })
+    }
+    pub(crate) async fn api_get_json_cached(&self,account:&Value,path:&str)->Result<Option<Value>> {
+        let key=format!("{}:{path}",required(account,"id")?);
+        let saved=self.api_etags.lock().ok().and_then(|m|m.get(&key).cloned());
+        let response=self.api_with_etag(account,Method::GET,path,None,saved.as_deref()).await?;
+        if response.status()==reqwest::StatusCode::NOT_MODIFIED { return Ok(None); }
+        let etag=response.headers().get("etag").and_then(|v|v.to_str().ok()).map(str::to_string);
+        let data:Value=response.json().await.map_err(|_|"上游返回非预期 JSON")?;
+        if let Some(etag)=etag {
+            if let Ok(mut map)=self.api_etags.lock() {
+                if map.len()>=MAX_ETAG_ENTRIES { map.clear(); }
+                map.insert(key,etag);
+            }
+        }
+        Ok(Some(data))
     }
     async fn api_json(&self,a:&Value,path:&str)->Result<Value> { self.api(a,Method::GET,path,None).await?.json().await.map_err(|_|"上游返回非预期 JSON".into()) }
     async fn who(&self,a:&Value)->Result<Value> {
@@ -95,6 +196,7 @@ impl Core {
         a["avatarUrl"]=user["avatar_url"].clone();
         self.db.put("accounts",&a)?;
         self.db.clear_project_pages(&account_id)?;
+        self.clear_account_rate_state(&account_id);
         self.event("account","success","账号连接成功",text(&a,"name"),None)?;
         Ok(a)
     }
@@ -116,7 +218,7 @@ impl Core {
         let a=self.db.need("accounts",text(&p,"accountId"))?;
         let kind=text(&a,"provider");
         let path=match kind {"github"=>format!("repos/{}/actions/runs?per_page=50",repo_path(&p)),"gitlab"=>format!("projects/{}/pipelines?per_page=50",segment(text(&p,"externalId"))),"jenkins"=>format!("{}api/json?tree=builds[number,displayName,result,building,timestamp,duration,url,actions[lastBuiltRevision[SHA1],parameters[name,value]]]{{0,50}}",Self::jenkins_path(&p)),_=>return Err("不支持的平台".into())};
-        let data=self.api_json(&a,&path).await?;
+        let Some(data)=self.api_get_json_cached(&a,&path).await? else { return Ok(json!([])); };
         let items=if kind=="github"{&data["workflow_runs"]}else if kind=="jenkins"{&data["builds"]}else{&data};
         let mut runs=vec![];
         for r in items.as_array().ok_or("构建列表格式错误")? {
@@ -133,16 +235,42 @@ impl Core {
         }
         Ok(json!(runs))
     }
-    pub async fn refresh(self:&Arc<Self>)->Result<Value> {
+    pub async fn refresh(self:&Arc<Self>)->Result<Value> { self.refresh_inner(false).await }
+    pub(crate) async fn refresh_inner(self:&Arc<Self>,is_background:bool)->Result<Value> {
         let _guard=self.refreshing.try_lock().map_err(|_|"正在刷新，请稍后".to_string())?;
-        let mut errors=vec![];let mut count=0;let mut accounts=0;
+        let mut errors=vec![];let mut count=0usize;let mut accounts=0usize;
+        let all_projects=self.db.all("projects")?;
         for a in self.db.all("accounts")? {
             let aid=text(&a,"id");
-            if let Err(e)=self.check_account(aid).await {errors.push(json!({"accountId":aid,"message":e}));continue;}
-            accounts+=1;
-            for p in self.db.all("projects")?.iter().filter(|p|text(p,"accountId")==aid && p["enabled"]==true) {
-                match self.list_runs(text(p,"id")).await {Ok(v)=>count+=v.as_array().map_or(0,Vec::len),Err(e)=>errors.push(json!({"accountId":aid,"message":format!("{}: {e}",text(p,"fullName"))}))}
+            if is_background && self.is_background_throttled(aid).is_some() { continue; }
+            let enabled:Vec<_>=all_projects.iter().filter(|p|text(p,"accountId")==aid && p["enabled"]==true).collect();
+            let last_checked=chrono::DateTime::parse_from_rfc3339(text(&a,"lastCheckedAt")).ok().map(|d|d.timestamp()).unwrap_or(0);
+            let need_check=enabled.is_empty() || text(&a,"status")!="healthy" || chrono::Utc::now().timestamp()-last_checked>=ACCOUNT_RECHECK_SECS;
+            if need_check {
+                if let Err(e)=self.check_account(aid).await {errors.push(json!({"accountId":aid,"message":e}));continue;}
             }
+            accounts+=1;
+            let mut healthy=true;
+            for p in enabled {
+                match self.list_runs(text(p,"id")).await {
+                    Ok(v)=>count+=v.as_array().map_or(0,Vec::len),
+                    Err(e)=>{
+                        if is_rate_limit_error(&e) { errors.push(json!({"accountId":aid,"message":e})); break; }
+                        if e.starts_with("401") || e.starts_with("403") {
+                            if let Ok(mut acc)=self.db.need("accounts",aid) {
+                                acc["status"]=json!(if e.starts_with("401"){"expired"}else{"unauthorized"});
+                                acc["lastCheckedAt"]=json!(now());
+                                let _=self.db.put("accounts",&acc);
+                            }
+                            healthy=false;
+                            errors.push(json!({"accountId":aid,"message":e}));
+                            break;
+                        }
+                        errors.push(json!({"accountId":aid,"message":format!("{}: {e}",text(p,"fullName"))}));
+                    }
+                }
+            }
+            if !healthy { accounts=accounts.saturating_sub(1); }
         }
         Ok(json!({"accounts":accounts,"runs":count,"errors":errors}))
     }
@@ -153,12 +281,17 @@ impl Core {
         Ok(json!(v["workflows"].as_array().unwrap_or(&vec![]).iter().filter(|w|text(w,"state")=="active").map(|w|json!({"id":w["id"].to_string(),"name":w["name"],"path":w["path"]})).collect::<Vec<_>>()))
     }
     async fn jenkins_post(&self,a:&Value,path:&str)->Result<()> {
+        let aid=required(a,"id")?;
+        let lock={let mut locks=self.api_locks.lock().map_err(|e|e.to_string())?;locks.entry(aid.into()).or_insert_with(||Arc::new(tokio::sync::Mutex::new(()))).clone()};
+        let crumb=match self.api(a,Method::GET,"crumbIssuer/api/json",None).await {
+            Ok(r)=>{let crumb:Value=r.json().await.map_err(|_|"Jenkins Crumb 格式错误")?;Some((required(&crumb,"crumbRequestField")?.to_string(),required(&crumb,"crumb")?.to_string()))},
+            Err(e) if e.starts_with("404")=>None,Err(e)=>return Err(e),
+        };
+        let _guard=lock.lock().await;
+        self.pace_account(aid,true).await;
         let token=self.secrets.get(text(a,"secretRef"))?;
         let mut req=self.client.post(self.provider_url(a,path)).basic_auth(text(a,"username"),Some(&token));
-        match self.api(a,Method::GET,"crumbIssuer/api/json",None).await {
-            Ok(r)=>{let crumb:Value=r.json().await.map_err(|_|"Jenkins Crumb 格式错误")?;req=req.header(required(&crumb,"crumbRequestField")?,required(&crumb,"crumb")?);},
-            Err(e) if e.starts_with("404")=>(),Err(e)=>return Err(e),
-        }
+        if let Some((field,value))=crumb { req=req.header(field,value); }
         let r=req.send().await.map_err(|_|"无法连接 Jenkins")?;
         check(r.status().is_success() || r.status()==reqwest::StatusCode::FOUND,"Jenkins 拒绝操作，请检查 Build/Cancel 权限和 Crumb 配置")
     }
@@ -316,8 +449,12 @@ impl Core {
             if let Some(asset)=release["assets"].as_array().and_then(|v|v.iter().find(|v|text(v,"name")==text(&artifact,"name"))){self.api(&account,Method::DELETE,&format!("{repo}/releases/assets/{}",asset["id"]),None).await?;}
             let mut url=upload_url.clone();url.query_pairs_mut().append_pair("name",text(&artifact,"name"));
             let file=tokio::fs::File::open(path).await.map_err(|e|e.to_string())?;
+            self.pace_account(text(&account,"id"),true).await;
             let token=self.secrets.get(text(&account,"secretRef"))?;
             let r=self.client.post(url).bearer_auth(token).header("Content-Type","application/octet-stream").header("Content-Length",size).body(reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file))).send().await.map_err(|_|"Release 上传中断，已成功上传的文件仍保留")?;
+            if let Some(wait)=self.record_rate_headers(text(&account,"id"),&format!("{}:core",text(&account,"id")),r.headers(),r.status().as_u16()) {
+                return Err(format!("Release 上传触发限流 ({})，请在 {wait} 秒后重试，已成功上传的文件仍保留",r.status().as_u16()));
+            }
             check(r.status().is_success(),&format!("Release 上传失败 ({})，已成功上传的文件仍保留",r.status().as_u16()))?;
         }
         self.event("deploy","success",if draft{"Release 草稿已上传"}else{"Release 已发布"},&format!("{} · {tag}",text(&project,"fullName")),None)?;
