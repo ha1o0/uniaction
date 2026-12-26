@@ -199,8 +199,13 @@ pub fn validate_control_url(raw: &str, allow_lan_http: bool) -> Result<String> {
 pub fn validate_artifact_pattern(pattern: &str) -> Result<()> {
     check(!pattern.trim().is_empty(), "产物 Glob 不能为空")?;
     let path = Path::new(pattern);
+    let starts_root = pattern.starts_with('/') || pattern.starts_with('\\');
+    let has_drive_prefix = pattern.as_bytes().get(1) == Some(&b':')
+        && pattern.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
     check(
         !path.is_absolute()
+            && !starts_root
+            && !has_drive_prefix
             && !pattern.split(['/', '\\']).any(|part| part == ".."),
         "产物 Glob 必须位于工作目录内，不能使用绝对路径或 ..",
     )?;

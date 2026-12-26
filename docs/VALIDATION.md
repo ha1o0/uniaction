@@ -1,5 +1,12 @@
 # 验证记录
 
+## Windows CI 修复：跨平台产物 Glob 绝对路径校验 — 2026-12-26
+
+- GitHub Actions run `51915416808`：`desktop (ubuntu-24.04)` 与 `desktop (macos-latest)` 通过，`desktop (windows-latest)` 在 `core::runner_tests::runner_url_and_config_validation` 失败（`validate_artifact_pattern("/tmp/abs.zip")`）。
+- 根因：Windows 上 `Path::new("/tmp/abs.zip").is_absolute()` 返回 `false`（仅带盘符的路径被视为 absolute，前导 `/` 或 `\` 属于 rooted），反之 Unix 上 `C:\abs.zip` 也不被视为 absolute。
+- 修复（`src-tauri/src/core/runner.rs`、`src-tauri/src/core/runner_tests.rs`）：`validate_artifact_pattern` 补充前导 `/`、`\` 与 ASCII 盘符前缀（如 `C:`）拦截，并在单元测试中覆盖 `/tmp/abs.zip`、`\tmp\abs.zip`、`C:\abs.zip`、`C:/abs.zip`。
+- 本地验证：`npm run core:check` 与 `npm run core:test -- --locked`（**27/27**）通过；提交推送后待 GitHub Actions `windows-latest` 复验。
+
 ## 产物中心与活动记录同步紧凑固定布局 — 2026-12-26
 
 - **布局同步（`src/App.tsx`、`src/features/Artifacts.tsx`、`src/features/Activity.tsx`、`src/workspace.css`）**：

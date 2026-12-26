@@ -50,6 +50,9 @@ fn runner_url_and_config_validation() {
     assert!(validate_artifact_pattern("dist/*.zip").is_ok());
     assert!(validate_artifact_pattern("../escape.zip").is_err());
     assert!(validate_artifact_pattern("/tmp/abs.zip").is_err());
+    assert!(validate_artifact_pattern("\\tmp\\abs.zip").is_err());
+    assert!(validate_artifact_pattern("C:\\abs.zip").is_err());
+    assert!(validate_artifact_pattern("C:/abs.zip").is_err());
 
     let dir = tempfile::tempdir().unwrap();
     let cfg = sample_config(
